@@ -59,9 +59,15 @@ jobs:
   # and it is what turns "macOS is broken" from a user report into a red check.
   # `jemalloc-sys` cannot cross-compile its C build script, so the CLI is
   # checked without it; all the platform-conditional code is in the core crate.
+  # `zstd-sys` cannot either, and the core crate needs it, so it is sent to the
+  # runner's own libzstd through pkg-config instead of building one: a check
+  # never links, so the library's architecture does not matter.
   cross:
     name: cross-check / ${{ matrix.target }}
     runs-on: ubuntu-latest
+    env:
+      ZSTD_SYS_USE_PKG_CONFIG: "1"
+      PKG_CONFIG_ALLOW_CROSS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +81,7 @@ jobs:
           targets: ${{ matrix.target }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libzstd-dev
       - run: cargo clippy --target ${{ matrix.target }} -p cuttlefish-rs --all-targets -- -D warnings
       - run: cargo check --target ${{ matrix.target }} -p cuttlefish-rs-cli --no-default-features
 

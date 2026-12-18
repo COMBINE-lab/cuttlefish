@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- zstd-compressed input is read directly
+  ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). libzstd decodes
+  it on a thread of its own, overlapped with parsing, and reads concatenated
+  frames and frames written with `zstd --long=31`. A zstd frame decodes
+  serially, at about 700 MB/s on the test machines, and that rate bounds a
+  single large `.zst`. Partitioning a 15.0 GB pangenome FASTA (3.9 GB as zstd)
+  at 64 threads on an idle 128-core node took about 21.5 s from the `.zst`,
+  against 14–15.5 s from the plain file and 19–24 s through
+  `--seq <(zstd -dc ...)`. On a busier host with an older zstd it took 26 s,
+  against 15.5 s and 33 s. A full build from the `.zst` gave the same
+  185,222,150 unitigs as 3.1.0 from the plain file.
+- Compression is told from a file's first bytes rather than its name, so gzip
+  and zstd input is decompressed whatever it is called, including through a
+  pipe. xz, bzip2 and lz4 input is rejected with a message that names the
+  format and how to decompress it; it used to fail as an unknown FASTA/FASTQ
+  format.
+- zstd decode threads come out of the `--threads` budget, as gzip's do. A file
+  under 4 MiB, or one opened while the budget is spent, decodes on its
+  reader's thread.
+- Library users: `InputError` has a new variant, `UnsupportedCompression`, so
+  an exhaustive `match` on it needs another arm. Building `cuttlefish-rs` on
+  its own now needs a C compiler, for the bundled libzstd; the command-line
+  tool's default jemalloc build already did.
+
 ## 3.1.0
 
 Faster builds that write far less to the working directory, with the same

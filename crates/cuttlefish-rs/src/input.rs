@@ -2,6 +2,7 @@
 //!
 //! Parsers split records at non-ACGT symbols. Borrowed callbacks are preferred
 //! by the production partitioner so sequence data does not need to be copied.
+//! Compression, gzip or zstd, is told by each file's first bytes, not its name.
 
 use crate::dna::is_dna_ascii;
 use crate::params::BuildParams;
@@ -111,12 +112,15 @@ where
 }
 
 /// As [`parse_fragments_borrowed`], but permitted to use `inflate_workers`
-/// threads to decompress gzip input.
+/// threads to decompress gzip or zstd input.
 ///
 /// The decompressed byte stream is identical either way; only the work of
 /// producing it is shared out. BGZF blocks inflate on the dedicated
 /// block-parallel reader; plain gzip members inflate through rapidgzip's
 /// speculative parallel decoder, which finds block boundaries mid-stream.
+/// A zstd frame decodes serially, so a budget above one buys a zstd file one
+/// decode thread of its own, overlapped with parsing. zstd files open at once
+/// share the budget, and any beyond it decode inline.
 pub fn parse_fragments_borrowed_with<P, F>(
     path: P,
     source_id: u32,
@@ -143,7 +147,8 @@ where
 /// decoder even when a parallel budget exists: rapidgzip's speculative
 /// startup only pays for itself on streams with room to split, and the
 /// many-tiny-files regime (a pangenome of per-genome gzips) would otherwise
-/// spend more on per-file decoder setup than on inflation.
+/// spend more on per-file decoder setup than on inflation. A zstd decode
+/// thread, with its chunk buffers, is held to the same floor.
 const PARALLEL_INFLATE_MIN_COMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// As [`parse_fragments_borrowed_with`], with an optional shared
@@ -164,29 +169,316 @@ where
     F: for<'a> FnMut(BorrowedSequenceFragment<'a>) -> Result<(), InputError>,
 {
     let path = path.as_ref();
-    let file = fs::File::open(path).map_err(|source| InputError::Io {
+    let io_error = |source| InputError::Io {
         path: path.to_path_buf(),
         source,
-    })?;
-    let input: Box<dyn Read> = if path.extension().is_some_and(|ext| ext == "gz") {
-        // rapidgzip covers the whole gzip family: BGZF's independent members
-        // decode block-parallel, and plain single-member gzip decodes through
-        // speculative mid-stream splits. Measured at parity with the retired
-        // dedicated BGZF reader over three interleaved pairs.
-        let large_enough = file
-            .metadata()
-            .map(|meta| meta.len() >= PARALLEL_INFLATE_MIN_COMPRESSED_BYTES)
-            .unwrap_or(false);
-        if inflate_workers > 1 && large_enough && !sequential_inflate_diagnostic() {
-            open_parallel_gzip_reader(path, inflate_workers, pool, registry)?
-        } else {
-            Box::new(MultiGzDecoder::new(file))
+    };
+    let mut file = fs::File::open(path).map_err(io_error)?;
+    // Compression is told by the first bytes rather than the name, so a
+    // misnamed file still reads and a compressed one never reaches the format
+    // sniffer as binary.
+    let mut magic = [0u8; MAGIC_BYTES];
+    let magic_len = fill_from(&mut file, &mut magic).map_err(io_error)?;
+    let magic = &magic[..magic_len];
+    let input: Box<dyn Read> = match detect_compression(magic) {
+        InputCompression::None => Box::new(rewound(magic, file)),
+        InputCompression::Gzip => {
+            // rapidgzip covers the whole gzip family: BGZF's independent
+            // members decode block-parallel, and plain single-member gzip
+            // decodes through speculative mid-stream splits. Measured at
+            // parity with the retired dedicated BGZF reader over three
+            // interleaved pairs. It opens the file afresh, so the bytes read
+            // above need no putting back.
+            let large_enough = file
+                .metadata()
+                .map(|meta| meta.len() >= PARALLEL_INFLATE_MIN_COMPRESSED_BYTES)
+                .unwrap_or(false);
+            if inflate_workers > 1 && large_enough && !sequential_inflate_diagnostic() {
+                open_parallel_gzip_reader(path, inflate_workers, pool, registry)?
+            } else {
+                Box::new(MultiGzDecoder::new(rewound(magic, file)))
+            }
         }
-    } else {
-        Box::new(file)
+        InputCompression::Zstd => {
+            // A pipe counts as large: its size is unknown, and a stream handed
+            // over that way is usually a big one.
+            let large = file.metadata().is_ok_and(|meta| {
+                !meta.is_file() || meta.len() >= PARALLEL_INFLATE_MIN_COMPRESSED_BYTES
+            });
+            let claim = if inflate_workers > 1 && large {
+                DecodeThreadClaim::try_claim(&ZSTD_DECODE_THREADS, inflate_workers)
+            } else {
+                None
+            };
+            match claim {
+                Some(claim) => {
+                    // The parser reads the decode thread's chunks in place, so
+                    // this path skips the buffering copy below.
+                    let reader =
+                        ThreadedZstdReader::spawn(rewound(magic, file), ZSTD_CHUNK_BYTES, claim)
+                            .map_err(io_error)?;
+                    return parse_input_reader(path, reader, source_id, min_len, &mut on_fragment);
+                }
+                None => Box::new(zstd_decoder(rewound(magic, file)).map_err(io_error)?),
+            }
+        }
+        InputCompression::Unsupported(format) => {
+            return Err(InputError::UnsupportedCompression {
+                path: path.to_path_buf(),
+                format,
+            });
+        }
     };
     let reader = BufReader::with_capacity(1024 * 1024, input);
     parse_input_reader(path, reader, source_id, min_len, &mut on_fragment)
+}
+
+/// How an input file is compressed, as its first bytes tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputCompression {
+    None,
+    Gzip,
+    Zstd,
+    /// A format recognized only so that the error can name it.
+    Unsupported(&'static str),
+}
+
+/// Bytes read to tell the formats apart; xz's magic number is the longest.
+const MAGIC_BYTES: usize = 6;
+
+fn detect_compression(magic: &[u8]) -> InputCompression {
+    match magic {
+        // BGZF is gzip with an extra header field, so it lands here too.
+        [0x1f, 0x8b, ..] => InputCompression::Gzip,
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => InputCompression::Zstd,
+        // A skippable frame (magic 0x184D2A50 to 0x184D2A5F, little-endian),
+        // which pzstd writes ahead of each frame. libzstd steps over it.
+        [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => InputCompression::Zstd,
+        [0xfd, b'7', b'z', b'X', b'Z', 0x00, ..] => InputCompression::Unsupported("xz"),
+        [b'B', b'Z', b'h', b'1'..=b'9', ..] => InputCompression::Unsupported("bzip2"),
+        [0x04, 0x22, 0x4d, 0x18, ..] => InputCompression::Unsupported("lz4"),
+        _ => InputCompression::None,
+    }
+}
+
+/// Fills `buf` from `reader`, stopping short only at the end of input.
+fn fill_from(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+/// The bytes read to identify a file, put back in front of the rest of it.
+/// A pipe cannot seek, and process substitution hands over a pipe.
+fn rewound(magic: &[u8], file: fs::File) -> impl Read + Send + 'static {
+    std::io::Cursor::new(magic.to_vec()).chain(file)
+}
+
+/// The largest window a zstd frame may ask for. libzstd refuses frames above
+/// 128 MiB unless told otherwise, and `zstd --long=31` writes 2 GiB ones.
+const ZSTD_WINDOW_LOG_MAX: u32 = if cfg!(target_pointer_width = "64") {
+    31
+} else {
+    30
+};
+
+/// A streaming zstd decoder over every frame in `source`, in order.
+fn zstd_decoder<R: Read>(
+    source: R,
+) -> std::io::Result<zstd::stream::read::Decoder<'static, BufReader<R>>> {
+    let mut decoder =
+        zstd::stream::read::Decoder::with_buffer(BufReader::with_capacity(1024 * 1024, source))?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX)?;
+    Ok(decoder)
+}
+
+/// Decompressed bytes in each chunk a zstd decode thread hands over. Smaller
+/// chunks decode no faster, and with the partition's workers running they
+/// made a 15 GB partition about 4 s slower in most runs (128 KiB to 1 MiB,
+/// with the same bytes queued), presumably from the extra handoffs.
+const ZSTD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Chunks a zstd decode thread may have waiting for the parser.
+const ZSTD_CHUNKS_AHEAD: usize = 2;
+
+/// zstd decode threads running now, across every open input.
+static ZSTD_DECODE_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of the decode budget's threads, held by a zstd decode thread and given
+/// back when it ends.
+///
+/// The partitioner grants every open file the whole decode budget, which
+/// gzip's shared decoder pool keeps as one ceiling over them all. A zstd file
+/// takes a single thread, so here the ceiling is a count: when many large zstd
+/// files are open at once, those that find the budget spent decode inline
+/// rather than run more threads than `--threads` allows.
+struct DecodeThreadClaim(&'static std::sync::atomic::AtomicUsize);
+
+impl DecodeThreadClaim {
+    fn try_claim(running: &'static std::sync::atomic::AtomicUsize, budget: usize) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut count = running.load(Ordering::Acquire);
+        while count < budget {
+            match running.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(running)),
+                Err(now) => count = now,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for DecodeThreadClaim {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// A zstd stream decoded on a thread of its own and parsed in place.
+///
+/// libzstd decodes one frame at about 700 MB/s on a core, and the record
+/// parser consumes plain FASTA at about 1.1 GB/s, so on one thread the two
+/// would add up to about 430 MB/s; on two, decoding sets the pace. The decode
+/// thread fills whole chunks and sends them through a bounded
+/// channel, which keeps it at most [`ZSTD_CHUNKS_AHEAD`] chunks ahead. The
+/// parser reads each chunk where it lies and sends it back for reuse.
+struct ThreadedZstdReader {
+    /// Taken on drop: hanging up stops a decoder that is blocked on a send.
+    chunks: Option<std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>>,
+    spent: std::sync::mpsc::Sender<Vec<u8>>,
+    current: Vec<u8>,
+    position: usize,
+    finished: bool,
+    decoder: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ThreadedZstdReader {
+    fn spawn<R: Read + Send + 'static>(
+        source: R,
+        chunk_bytes: usize,
+        claim: DecodeThreadClaim,
+    ) -> std::io::Result<Self> {
+        let (chunk_sender, chunks) = std::sync::mpsc::sync_channel(ZSTD_CHUNKS_AHEAD);
+        let (spent, spent_chunks) = std::sync::mpsc::channel();
+        let decoder = std::thread::Builder::new()
+            .name("cf3rs-zstd".to_owned())
+            .spawn(move || {
+                // The thread goes back to the budget as soon as decoding ends,
+                // while the parser may still be reading the last chunks.
+                let _claim = claim;
+                decode_zstd_chunks(source, chunk_bytes, &chunk_sender, &spent_chunks);
+            })?;
+        Ok(Self {
+            chunks: Some(chunks),
+            spent,
+            current: Vec::new(),
+            position: 0,
+            finished: false,
+            decoder: Some(decoder),
+        })
+    }
+}
+
+/// The decode thread: full chunks, then an empty one to mark the end. An
+/// error goes in place of the chunk it spoiled and ends the stream.
+fn decode_zstd_chunks<R: Read>(
+    source: R,
+    chunk_bytes: usize,
+    chunks: &std::sync::mpsc::SyncSender<std::io::Result<Vec<u8>>>,
+    spent: &std::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let mut decoder = match zstd_decoder(source) {
+        Ok(decoder) => decoder,
+        Err(error) => {
+            let _ = chunks.send(Err(error));
+            return;
+        }
+    };
+    loop {
+        let mut chunk = spent.try_recv().unwrap_or_default();
+        chunk.resize(chunk_bytes, 0);
+        let filled = match fill_from(&mut decoder, &mut chunk) {
+            Ok(filled) => filled,
+            Err(error) => {
+                let _ = chunks.send(Err(error));
+                return;
+            }
+        };
+        chunk.truncate(filled);
+        // A failed send means the reader is gone, and so is the need to decode.
+        if filled > 0 && chunks.send(Ok(chunk)).is_err() {
+            return;
+        }
+        if filled < chunk_bytes {
+            let _ = chunks.send(Ok(Vec::new()));
+            return;
+        }
+    }
+}
+
+impl BufRead for ThreadedZstdReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.position == self.current.len() && !self.finished {
+            let spent = std::mem::take(&mut self.current);
+            self.position = 0;
+            if spent.capacity() > 0 {
+                // A decoder that has finished no longer takes chunks back.
+                let _ = self.spent.send(spent);
+            }
+            match self.chunks.as_ref().map(std::sync::mpsc::Receiver::recv) {
+                Some(Ok(Ok(chunk))) if chunk.is_empty() => self.finished = true,
+                Some(Ok(Ok(chunk))) => self.current = chunk,
+                Some(Ok(Err(error))) => {
+                    self.finished = true;
+                    return Err(error);
+                }
+                // Hanging up without the end marker means the thread died;
+                // reporting the end of input would silently truncate it.
+                Some(Err(_)) | None => {
+                    self.finished = true;
+                    return Err(std::io::Error::other(
+                        "zstd decode thread stopped before the end of its input",
+                    ));
+                }
+            }
+        }
+        Ok(&self.current[self.position..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.position = (self.position + amount).min(self.current.len());
+    }
+}
+
+impl Read for ThreadedZstdReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let available = self.fill_buf()?;
+        let n = available.len().min(buf.len());
+        buf[..n].copy_from_slice(&available[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl Drop for ThreadedZstdReader {
+    fn drop(&mut self) {
+        drop(self.chunks.take());
+        if let Some(decoder) = self.decoder.take() {
+            let _ = decoder.join();
+        }
+    }
 }
 
 /// Parses a FASTA, FASTQ or plain-sequence stream, chosen by its first line.
@@ -849,6 +1141,11 @@ pub enum InputError {
     NoInput,
     EmptyFile(PathBuf),
     UnknownFormat(PathBuf),
+    /// Compressed in a recognized format that is not decoded: xz, bzip2, lz4.
+    UnsupportedCompression {
+        path: PathBuf,
+        format: &'static str,
+    },
     MalformedFastq(u64),
     Io {
         path: PathBuf,
@@ -869,6 +1166,13 @@ impl std::fmt::Display for InputError {
             Self::UnknownFormat(path) => {
                 write!(f, "unknown FASTA/FASTQ format: {}", path.display())
             }
+            // The format names are also the names of their command-line tools.
+            Self::UnsupportedCompression { path, format } => write!(
+                f,
+                "{path}: {format}-compressed input is not supported; decompress it first, \
+                 for example with --seq <({format} -dc {path})",
+                path = path.display()
+            ),
             Self::MalformedFastq(record) => write!(f, "malformed FASTQ record {record}"),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Read { source } => write!(f, "{source}"),
@@ -1152,5 +1456,214 @@ mod tests {
         assert_eq!(fragments[1].offset, 8);
 
         let _ = fs::remove_file(path);
+    }
+
+    /// Writes `bytes` to a temporary file whose name ends in `name`.
+    fn temp_input(name: &str, bytes: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("cf3rs-input-{}-{name}", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Every fragment of the file at `path`, read as the partitioner reads it.
+    fn parse_path(path: &Path, inflate_workers: usize) -> Result<(u64, Vec<Owned>), InputError> {
+        let mut out = Vec::new();
+        let records = parse_fragments_borrowed_with(path, 7, 2, inflate_workers, |f| {
+            out.push((f.source_id, f.record_id, f.offset, f.seq.to_vec()));
+            Ok(())
+        })?;
+        Ok((records, out))
+    }
+
+    /// What `bytes` parse to, read straight from memory.
+    fn parse_memory(bytes: &[u8]) -> (u64, Vec<Owned>) {
+        collect(|f| parse_input_reader(Path::new("<memory>"), bytes, 7, 2, &mut |x| f(x)))
+    }
+
+    /// Many messy FASTA texts, one after another.
+    fn sample_fasta() -> Vec<u8> {
+        (0..64u64)
+            .flat_map(|seed| {
+                let mut text = messy_fasta(seed);
+                text.push(b'\n');
+                text
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compression_is_told_by_magic_bytes() {
+        use InputCompression as C;
+        let cases: [(&[u8], C); 11] = [
+            (b"", C::None),
+            (b">r1\nACGT", C::None),
+            (b"@r1\nAC", C::None),
+            (b"ACGTAC", C::None),
+            (&[0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00], C::Gzip),
+            (&[0x28, 0xb5, 0x2f, 0xfd, 0x24, 0x00], C::Zstd),
+            (&[0x5e, 0x2a, 0x4d, 0x18, 0x04, 0x00], C::Zstd),
+            (b"\xfd7zXZ\x00", C::Unsupported("xz")),
+            (b"BZh91A", C::Unsupported("bzip2")),
+            (&[0x04, 0x22, 0x4d, 0x18, 0x64, 0x40], C::Unsupported("lz4")),
+            // A magic number cut short by the end of the file is none at all.
+            (&[0x28, 0xb5, 0x2f], C::None),
+        ];
+        for (magic, expected) in cases {
+            assert_eq!(detect_compression(magic), expected, "{magic:02x?}");
+        }
+    }
+
+    #[test]
+    fn zstd_input_parses_like_plain_input() {
+        let plain = sample_fasta();
+        let expected = parse_memory(&plain);
+        // Two frames, as concatenated `.zst` files or a multi-frame writer
+        // give, in a file whose name says nothing about compression.
+        let middle = plain.len() / 2;
+        let mut compressed = zstd::stream::encode_all(&plain[..middle], 1).unwrap();
+        compressed.extend(zstd::stream::encode_all(&plain[middle..], 3).unwrap());
+        let path = temp_input("zstd-two-frames.fa", &compressed);
+        // A file this small decodes inline even with a budget; the decode
+        // thread is covered by the chunk and pipe tests.
+        for workers in [1, 4] {
+            assert_eq!(
+                parse_path(&path, workers).unwrap(),
+                expected,
+                "{workers} worker(s)"
+            );
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn zstd_decode_thread_reassembles_any_chunk_size() {
+        let plain = sample_fasta();
+        let compressed = zstd::stream::encode_all(&plain[..], 3).unwrap();
+        let expected = parse_memory(&plain);
+        static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for chunk_bytes in [1, 7, 4096, plain.len(), plain.len() + 1] {
+            // A budget of one: each reader's thread must have given its claim
+            // back by the time the reader is dropped.
+            let claim = DecodeThreadClaim::try_claim(&RUNNING, 1).unwrap();
+            let source = std::io::Cursor::new(compressed.clone());
+            let reader = ThreadedZstdReader::spawn(source, chunk_bytes, claim).unwrap();
+            let parsed =
+                collect(|f| parse_input_reader(Path::new("<memory>"), reader, 7, 2, &mut |x| f(x)));
+            assert_eq!(parsed, expected, "chunks of {chunk_bytes} byte(s)");
+        }
+    }
+
+    #[test]
+    fn zstd_decode_threads_stay_within_the_budget() {
+        static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let first = DecodeThreadClaim::try_claim(&RUNNING, 2).unwrap();
+        let second = DecodeThreadClaim::try_claim(&RUNNING, 2).unwrap();
+        assert!(DecodeThreadClaim::try_claim(&RUNNING, 2).is_none());
+        // A larger budget, granted to a later file, still counts the threads
+        // already running.
+        let third = DecodeThreadClaim::try_claim(&RUNNING, 3).unwrap();
+        drop(first);
+        let fourth = DecodeThreadClaim::try_claim(&RUNNING, 3).unwrap();
+        assert!(DecodeThreadClaim::try_claim(&RUNNING, 3).is_none());
+        drop((second, third, fourth));
+        assert_eq!(RUNNING.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn truncated_zstd_input_is_an_error() {
+        let compressed = zstd::stream::encode_all(&sample_fasta()[..], 3).unwrap();
+        let path = temp_input("zstd-truncated.fa", &compressed[..compressed.len() - 9]);
+        for workers in [1, 4] {
+            assert!(parse_path(&path, workers).is_err(), "{workers} worker(s)");
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn compression_is_read_from_content_not_names() {
+        let fasta = b">r1\nACGTNNTA\n>r2\nGGNCC\n";
+        let expected = parse_memory(fasta);
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(fasta).unwrap();
+        let misnamed = [
+            temp_input("gzip-misnamed.fa", &encoder.finish().unwrap()),
+            temp_input(
+                "zstd-misnamed.fa.gz",
+                &zstd::stream::encode_all(&fasta[..], 3).unwrap(),
+            ),
+            temp_input("plain-misnamed.fa.zst", fasta),
+        ];
+        for path in misnamed {
+            assert_eq!(
+                parse_path(&path, 1).unwrap(),
+                expected,
+                "{}",
+                path.display()
+            );
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn unsupported_compression_is_named() {
+        for (format, magic) in [
+            ("xz", b"\xfd7zXZ\x00\x00\x04\xe6\xd6".as_slice()),
+            ("bzip2", b"BZh91AY&SY".as_slice()),
+            ("lz4", b"\x04\x22\x4d\x18\x64\x40\xa7".as_slice()),
+        ] {
+            let path = temp_input(&format!("unsupported.fa.{format}"), magic);
+            let error = parse_path(&path, 1).unwrap_err();
+            assert!(
+                matches!(&error, InputError::UnsupportedCompression { format: named, .. } if *named == format),
+                "{format}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains(&format!("{format}-compressed")),
+                "{message}"
+            );
+            assert!(message.contains(&format!("<({format} -dc ")), "{message}");
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compressed_input_reads_from_a_pipe() {
+        // Process substitution hands over a pipe, which cannot seek back over
+        // the bytes read to identify it.
+        use std::os::unix::ffi::OsStrExt;
+        let plain = sample_fasta();
+        let expected = parse_memory(&plain);
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&plain).unwrap();
+        let streams = [
+            ("zstd", zstd::stream::encode_all(&plain[..], 3).unwrap()),
+            ("gzip", gzip.finish().unwrap()),
+            ("plain", plain.clone()),
+        ];
+        for (name, bytes) in streams {
+            for workers in [1, 4] {
+                let fifo = std::env::temp_dir().join(format!(
+                    "cf3rs-input-{}-fifo-{name}-{workers}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_file(&fifo);
+                let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+                // SAFETY: `c_path` is a valid NUL-terminated path.
+                assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+                let writer = {
+                    let (fifo, bytes) = (fifo.clone(), bytes.clone());
+                    std::thread::spawn(move || fs::write(fifo, bytes))
+                };
+                let parsed = parse_path(&fifo, workers).unwrap();
+                writer.join().unwrap().unwrap();
+                assert_eq!(
+                    parsed, expected,
+                    "{name} through a pipe, {workers} worker(s)"
+                );
+                let _ = fs::remove_file(&fifo);
+            }
+        }
     }
 }

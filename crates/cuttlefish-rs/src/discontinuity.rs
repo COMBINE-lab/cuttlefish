@@ -3375,8 +3375,8 @@ impl SerialDiscontinuityContractor {
             meta_write_elapsed += meta_write_started.elapsed();
             meta_vertex_count += contracted.meta_vertices.len() as u64;
             meta_vertices_per_partition[partition] += contracted.meta_vertices.len();
-            for row in 0..=partition {
-                column.blocks[row][partition].clear();
+            for row in &mut column.blocks[..=partition] {
+                row[partition].clear();
             }
             column.stats = SerialEdgeMatrixStats::default();
             report_discontinuity_contraction_progress(completed + 1, total_partitions, started);

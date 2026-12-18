@@ -1903,7 +1903,7 @@ mod tests {
         let good = base.join("good.fa");
         std::fs::write(&good, b">r1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
         // A zero-byte `.gz` is the exact corruption seen in the wild: the file
-        // exists and is listed, but no gzip member can be read from it.
+        // exists and is listed, but holds nothing to read.
         let bad = base.join("bad.fa.gz");
         std::fs::write(&bad, b"").unwrap();
 

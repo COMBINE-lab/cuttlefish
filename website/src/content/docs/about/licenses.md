@@ -31,11 +31,12 @@ C++ Cuttlefish. The Rust implementation does not use KMC.
 ## Rust dependencies
 
 The Rust Cuttlefish 3 depends only on crates.io packages, all permissively
-licensed (MIT and/or Apache-2.0):
+licensed (MIT, Apache-2.0 or BSD):
 
 | Crate | Purpose |
 | --- | --- |
 | `flate2` (with `zlib-rs`) | gzip decompression of input |
+| `zstd` (bundling libzstd) | zstd decompression of input |
 | `hashbrown` | hash tables |
 | `lz4_flex` | bucket compression |
 | `libc` | `fallocate` hole punching, descriptor limits |

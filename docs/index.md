@@ -28,7 +28,7 @@ branch.
 ## Features
 
 - Parallel uncolored and colored compacted graph construction
-- FASTA, FASTQ, and gzip-compressed input
+- FASTA, FASTQ, and gzip- or zstd-compressed input
 - Reference graphs and cutoff-filtered read graphs
 - External-memory intermediates with adaptive I/O fanout
 - User-controlled worker count and soft memory budget
@@ -134,9 +134,11 @@ Exactly one of `--read` and `--ref` is required. Input options may be mixed and
 repeated, and they accept comma-separated values. `--dir` includes regular
 files directly within a directory and is not recursive.
 
-FASTA and FASTQ are detected from file contents. A `.gz` suffix enables gzip
-decompression. Characters outside `A`, `C`, `G`, and `T` split records into
-independent graph fragments.
+FASTA and FASTQ are detected from file contents, and so is compression: gzip
+(BGZF included) and zstd input is decompressed whatever the file is called. xz,
+bzip2 and lz4 input is rejected with a message that names the format;
+decompress it first, for example with `--seq <(xz -dc reads.fq.xz)`. Characters
+outside `A`, `C`, `G`, and `T` split records into independent graph fragments.
 
 An input that cannot be parsed aborts the build, so a truncated or empty file
 never silently yields an incomplete graph. `--skip-unreadable` reports such
@@ -192,6 +194,11 @@ speculative mid-stream splits. A single large `.gz` is therefore no longer
 bounded by one decompressing thread. Decode workers are drawn from the same
 `--threads` budget as everything else, never in addition to it, and are shared
 across all open inputs rather than allocated per file.
+
+A zstd frame cannot be split that way, so zstd input decodes on one thread per
+file, overlapped with parsing. These threads count against the same decode
+budget: a file under 4 MiB, or one opened while the budget is spent, decodes
+on its reader's thread instead.
 
 External-memory intermediates are placed in `--work-dir`. Fast local storage is
 recommended. Cuttlefish adapts its bucket fanout to the process descriptor

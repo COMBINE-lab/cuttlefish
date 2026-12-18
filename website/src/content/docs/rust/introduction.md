@@ -46,7 +46,7 @@ Both uncolored and colored builds use this same pipeline. See
 
 ## Highlights
 
-- FASTA, FASTQ, and gzip-compressed input
+- FASTA, FASTQ, and gzip- or zstd-compressed input
 - Reference and sequencing-read graph construction
 - Uncolored and positional colored compacted graphs
 - Parallel partitioning, local contraction, discontinuity contraction, and

@@ -49,6 +49,13 @@ scratch-probe.workspace = true
 scc = "3.8.4"
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 rapidgzip-core = { version = "0.3.1" }
+# libzstd for zstd-compressed input, built from its bundled C source: the
+# library's first C dependency, though the CLI's allocators already build C.
+# One zstd frame decodes at about 700 MB/s on a core, against about 215 MB/s
+# for the pure-Rust ruzstd, which would leave the decode thread far behind the
+# record parser. Decoding needs none of the default features (legacy formats,
+# dictionary training, array helpers).
+zstd = { version = "0.13", default-features = false }
 thread-broker = "0.1.0"
 crossbeam-utils = "0.8.22"
 

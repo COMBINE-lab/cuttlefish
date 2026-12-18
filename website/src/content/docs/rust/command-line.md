@@ -62,9 +62,12 @@ cuttlefish build --ref --seq a.fa,b.fa --seq c.fa --list more.txt --dir refs/
 Directory inputs include the regular files directly within the directory;
 traversal is **not** recursive.
 
-FASTA and FASTQ are detected from file contents rather than from the extension.
-Files ending in `.gz` are decompressed automatically. Characters outside `A`,
-`C`, `G`, and `T` split a record into independent graph fragments.
+FASTA and FASTQ are detected from file contents rather than from the extension,
+and so is compression: gzip (BGZF included) and zstd input is decompressed
+automatically, whatever the file is called. xz, bzip2 and lz4 input is rejected
+with a message that names the format; decompress it first, for example with
+`--seq <(xz -dc reads.fq.xz)`. Characters outside `A`, `C`, `G`, and `T` split a
+record into independent graph fragments.
 
 `--skip-unreadable` turns a file that fails to parse into a warning instead of
 an aborted run, which is what you want when sweeping a large heterogeneous

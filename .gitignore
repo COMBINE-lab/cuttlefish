@@ -40,10 +40,15 @@ data/ecoli-refseq-150/ncbi_dataset.zip
 data/ecoli-refseq-150/package/
 data/ecoli-refseq-150/genomes.list
 
-# Miscellaneous
+# agent, editor, and local states
 .vscode/
 external/
 .cache/
+.DS_Store
+.claude/
+CLAUDE.md
+notes/
+
 # The tracked .cargo/ configs carry portable per-target baselines; only the
 # per-machine local tuning file stays untracked.
 /.cargo/config.local.toml

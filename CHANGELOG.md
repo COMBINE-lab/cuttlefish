@@ -21,6 +21,20 @@
 - zstd decode threads come out of the `--threads` budget, as gzip's do. A file
   under 4 MiB, or one opened while the budget is spent, decodes on its
   reader's thread.
+- Partitioning reports its progress every 15 s
+  ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)): how much input
+  it has read, as a share of the total when every input is a regular file, how
+  many records, and the average rate. Sizes and rates are of the input files
+  as stored, so compressed bytes for compressed input. A partition that ends
+  within 15 s prints no report.
+- A build ends by reporting its total wall time, with the setup, partition and
+  graph build times that make it up
+  ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). "graph build
+  completed in" leaves out partitioning, and had been read as the total.
+- Uncolored partitioning reads each input's size once to put the largest
+  inputs first. It used to read the sizes again at every comparison of its
+  sort, which on a Linux host took 5.1 s for 150,000 files with their metadata
+  cached, against 0.3 s now.
 - Library users: `InputError` has a new variant, `UnsupportedCompression`, so
   an exhaustive `match` on it needs another arm. Building `cuttlefish-rs` on
   its own now needs a C compiler, for the bundled libzstd; the command-line

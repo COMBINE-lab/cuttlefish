@@ -151,6 +151,11 @@ failure.
 Reference builds use a default `(k + 1)`-mer cutoff of 1; read builds use 2.
 Use `--cutoff` to override either default.
 
+While partitioning, a build reports every 15 seconds how much of its input it
+has read: as a share of the total when every input is a regular file, with the
+records read and the average rate. It ends by reporting its total wall time,
+with the setup, partition and graph build times that make it up.
+
 Besides `build`, the binary carries `compare`, which decides whether two unitig
 FASTA files describe the same graph up to strand and rotation; `colors`, which
 reads a colored build's repository back (see [Output](#output)); and `cleanup`,

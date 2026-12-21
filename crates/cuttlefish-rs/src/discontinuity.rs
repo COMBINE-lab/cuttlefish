@@ -12884,6 +12884,7 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
     let mut build_elapsed = Duration::default();
     let mut contract_elapsed = Duration::default();
     let mut sink_io_elapsed = Duration::default();
+    let mut sink_bucket_elapsed = Duration::default();
     let mut sink_color_elapsed = Duration::default();
     let mut sink_edge_elapsed = Duration::default();
 
@@ -12947,6 +12948,7 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
             build_nanos: AtomicU64::new(0),
             contract_nanos: AtomicU64::new(0),
             sink_io_nanos: AtomicU64::new(0),
+            sink_bucket_nanos: AtomicU64::new(0),
             sink_color_nanos: AtomicU64::new(0),
             sink_edge_nanos: AtomicU64::new(0),
             ranges: Mutex::new(Vec::with_capacity(groups.len())),
@@ -13052,6 +13054,7 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
         build_elapsed = Duration::from_nanos(sink.build_nanos.load(Ordering::Relaxed));
         contract_elapsed = Duration::from_nanos(sink.contract_nanos.load(Ordering::Relaxed));
         sink_io_elapsed = Duration::from_nanos(sink.sink_io_nanos.load(Ordering::Relaxed));
+        sink_bucket_elapsed = Duration::from_nanos(sink.sink_bucket_nanos.load(Ordering::Relaxed));
         sink_color_elapsed = Duration::from_nanos(sink.sink_color_nanos.load(Ordering::Relaxed));
         sink_edge_elapsed = Duration::from_nanos(sink.sink_edge_nanos.load(Ordering::Relaxed));
         ranges = sink
@@ -13082,10 +13085,15 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
     }
     if workers > 1 {
         eprintln!(
-            "cuttlefish: local sink worker time: label/unitig I/O {:.3}s, color resolve/write {:.3}s, edge/range emission {:.3}s",
-            sink_io_elapsed.as_secs_f64(),
-            sink_color_elapsed.as_secs_f64(),
-            sink_edge_elapsed.as_secs_f64(),
+            "{}",
+            local_sink_time_line(
+                local_unitig_bucket_count != 0,
+                concurrent_color_runs.is_some(),
+                sink_io_elapsed,
+                sink_bucket_elapsed,
+                sink_color_elapsed,
+                sink_edge_elapsed,
+            )
         );
     }
 
@@ -13374,6 +13382,11 @@ struct ConcurrentLocalOutputSink<'a, const K: usize> {
     build_nanos: AtomicU64,
     contract_nanos: AtomicU64,
     sink_io_nanos: AtomicU64,
+    /// Time in the local-unitig bucket writers, which take each subgraph's
+    /// labels, unitig records and, in colored builds, color runs.
+    sink_bucket_nanos: AtomicU64,
+    /// Time writing color runs to their sidecar, which only colored builds
+    /// without local-unitig buckets use.
     sink_color_nanos: AtomicU64,
     sink_edge_nanos: AtomicU64,
     ranges: Mutex<Vec<ExternalLocalUnitigRange>>,
@@ -13482,6 +13495,14 @@ impl<'a, const K: usize> ConcurrentLocalOutputSink<'a, K> {
         } else {
             0
         };
+        let bucket_started = Instant::now();
+        self.sink_color_nanos.fetch_add(
+            bucket_started
+                .duration_since(color_started)
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64,
+            Ordering::Relaxed,
+        );
         let local_unitig_base = if unitig_bucket != 0 {
             let writers = self
                 .local_unitig_writers
@@ -13496,8 +13517,11 @@ impl<'a, const K: usize> ConcurrentLocalOutputSink<'a, K> {
         } else {
             unitig_base
         };
-        self.sink_color_nanos.fetch_add(
-            color_started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
+        self.sink_bucket_nanos.fetch_add(
+            bucket_started
+                .elapsed()
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64,
             Ordering::Relaxed,
         );
 
@@ -13743,6 +13767,38 @@ fn local_bucket_groups(
             })
         })
         .collect()
+}
+
+/// The concurrent local sink's timing line, which names each timer by what it
+/// measured. With local-unitig buckets, the bucket writers take the labels,
+/// unitig records and any color runs, so the direct writes carry only the
+/// trivial unitigs. Without buckets, the direct writes carry the labels and
+/// unitig records, and color runs go to their sidecar.
+fn local_sink_time_line(
+    bucketed: bool,
+    color_sidecar: bool,
+    direct: Duration,
+    bucket: Duration,
+    color_runs: Duration,
+    edges: Duration,
+) -> String {
+    let direct_label = if bucketed {
+        "trivial-unitig I/O"
+    } else {
+        "label/unitig I/O"
+    };
+    let mut parts = vec![format!("{direct_label} {:.3}s", direct.as_secs_f64())];
+    if bucketed {
+        parts.push(format!(
+            "local-unitig bucket write {:.3}s",
+            bucket.as_secs_f64()
+        ));
+    }
+    if color_sidecar {
+        parts.push(format!("color-run write {:.3}s", color_runs.as_secs_f64()));
+    }
+    parts.push(format!("edge/range emission {:.3}s", edges.as_secs_f64()));
+    format!("cuttlefish: local sink worker time: {}", parts.join(", "))
 }
 
 fn report_local_contraction_progress(done: usize, total: usize, started: Instant) {
@@ -14348,6 +14404,40 @@ mod materialized_record_tests {
         assert!(buckets >= 1 && buckets.is_power_of_two());
         assert_eq!(open_writers, buckets);
         assert!(workers >= 1);
+    }
+
+    #[test]
+    fn local_sink_time_line_names_the_writers_each_mode_uses() {
+        let secs = Duration::from_secs_f64;
+        assert_eq!(
+            local_sink_time_line(
+                true,
+                false,
+                secs(1.5),
+                secs(137.25),
+                Duration::ZERO,
+                secs(43.0)
+            ),
+            "cuttlefish: local sink worker time: trivial-unitig I/O 1.500s, \
+             local-unitig bucket write 137.250s, edge/range emission 43.000s"
+        );
+        assert_eq!(
+            local_sink_time_line(false, true, secs(2.0), Duration::ZERO, secs(0.5), secs(3.0)),
+            "cuttlefish: local sink worker time: label/unitig I/O 2.000s, \
+             color-run write 0.500s, edge/range emission 3.000s"
+        );
+        assert_eq!(
+            local_sink_time_line(
+                false,
+                false,
+                secs(2.0),
+                Duration::ZERO,
+                Duration::ZERO,
+                secs(3.0)
+            ),
+            "cuttlefish: local sink worker time: label/unitig I/O 2.000s, \
+             edge/range emission 3.000s"
+        );
     }
 
     #[test]

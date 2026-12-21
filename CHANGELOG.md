@@ -35,6 +35,15 @@
   inputs first. It used to read the sizes again at every comparison of its
   sort, which on a Linux host took 5.1 s for 150,000 files with their metadata
   cached, against 0.3 s now.
+- The "local sink worker time" line names each timer by what it measures
+  ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). In colored and
+  uncolored builds alike, the timer labelled "color resolve/write" measured
+  the local-unitig bucket writers, which take the labels, unitig records and
+  any color runs; it now reads "local-unitig bucket write". The direct writes
+  beside it then carry only the trivial unitigs, and read "trivial-unitig
+  I/O". Multi-threaded builds use buckets unless file descriptors run short;
+  without them, the timer reads "color-run write" in colored builds and is
+  left out of uncolored ones.
 - Library users: `InputError` has a new variant, `UnsupportedCompression`, so
   an exhaustive `match` on it needs another arm. Building `cuttlefish-rs` on
   its own now needs a C compiler, for the bundled libzstd; the command-line

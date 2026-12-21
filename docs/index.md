@@ -206,8 +206,13 @@ budget: a file under 4 MiB, or one opened while the budget is spent, decodes
 on its reader's thread instead.
 
 External-memory intermediates are placed in `--work-dir`. Fast local storage is
-recommended. Cuttlefish adapts its bucket fanout to the process descriptor
-limit, and narrows the maximal-unitig fanout at high worker counts, so a large
+recommended: as a rough scale, an uncolored k = 63 build of a 15 Gbp human
+pangenome writes about 100 GB in all and peaks near 60 GB of scratch, and a
+network filesystem can make such a build several times slower. Prefer
+node-local disk, or `/dev/shm` on a node with memory to spare.
+
+Cuttlefish adapts its bucket fanout to the process descriptor limit, and
+narrows the maximal-unitig fanout at high worker counts, so a large
 `ulimit -n` is not required. Uncolored partition buckets are LZ4-compressed by
 default, trading CPU for temporary-disk usage; `--no-compress-buckets` turns
 that off. Colored buckets are always compressed, and are unaffected by either

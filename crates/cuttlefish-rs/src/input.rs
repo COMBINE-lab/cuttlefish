@@ -139,8 +139,109 @@ where
         inflate_workers,
         None,
         None,
+        None,
         on_fragment,
     )
+}
+
+/// Input read so far, in file bytes and records, shared by every reader of a
+/// partition run so that one thread can report on them all.
+#[derive(Debug, Default)]
+pub(crate) struct ReadProgress {
+    bytes: std::sync::atomic::AtomicU64,
+    records: std::sync::atomic::AtomicU64,
+}
+
+impl ReadProgress {
+    /// Bytes of the input files read, as stored: compressed bytes for a
+    /// compressed file.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Records read. A file's count arrives in steps of
+    /// [`RECORDS_PER_REPORT`] and is made exact when the file ends.
+    pub(crate) fn records(&self) -> u64 {
+        self.records.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_bytes(&self, bytes: u64) {
+        self.bytes
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn add_records(&self, records: u64) {
+        if records > 0 {
+            self.records
+                .fetch_add(records, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Records a reader parses between additions to [`ReadProgress`], which keeps
+/// the readers of short-read input off the shared counter.
+const RECORDS_PER_REPORT: u64 = 4096;
+
+/// An input file that adds what is read from it to a [`ReadProgress`].
+///
+/// The count is the furthest offset any read has reached, so bytes read
+/// twice count once: the magic number, which a parallel gzip decoder reads
+/// again, and whatever that decoder's speculative workers read out of order.
+/// A file read to its end counts as its length.
+struct CountedFile {
+    file: fs::File,
+    progress: Option<std::sync::Arc<ReadProgress>>,
+    /// Where the next sequential read starts.
+    cursor: u64,
+    furthest: std::sync::atomic::AtomicU64,
+}
+
+impl CountedFile {
+    fn new(file: fs::File, progress: Option<std::sync::Arc<ReadProgress>>) -> Self {
+        Self {
+            file,
+            progress,
+            cursor: 0,
+            furthest: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn metadata(&self) -> std::io::Result<fs::Metadata> {
+        self.file.metadata()
+    }
+
+    /// Notes that a read has reached offset `end`.
+    fn reached(&self, end: u64) {
+        if let Some(progress) = &self.progress {
+            let before = self
+                .furthest
+                .fetch_max(end, std::sync::atomic::Ordering::Relaxed);
+            if end > before {
+                progress.add_bytes(end - before);
+            }
+        }
+    }
+}
+
+impl Read for CountedFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buf)?;
+        self.cursor += read as u64;
+        self.reached(self.cursor);
+        Ok(read)
+    }
+}
+
+impl rapidgzip_core::ReadAt for CountedFile {
+    fn len(&self) -> std::io::Result<u64> {
+        rapidgzip_core::ReadAt::len(&self.file)
+    }
+
+    fn read_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = rapidgzip_core::ReadAt::read_at(&self.file, offset, buffer)?;
+        self.reached(offset + read as u64);
+        Ok(read)
+    }
 }
 
 /// Files whose compressed size falls below this go through the serial
@@ -153,8 +254,11 @@ const PARALLEL_INFLATE_MIN_COMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// As [`parse_fragments_borrowed_with`], with an optional shared
 /// [`rapidgzip_core::DecoderPool`] bounding aggregate decode slots across
-/// every open file, and an optional [`InflateRegistry`] that gains control of
-/// every rapidgzip decoder opened for this file.
+/// every open file, an optional [`InflateRegistry`] that gains control of
+/// every rapidgzip decoder opened for this file, and an optional
+/// [`ReadProgress`] that the file's bytes and records are added to as they
+/// are read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_fragments_borrowed_with_registry<P, F>(
     path: P,
     source_id: u32,
@@ -162,18 +266,64 @@ pub(crate) fn parse_fragments_borrowed_with_registry<P, F>(
     inflate_workers: usize,
     pool: Option<&rapidgzip_core::DecoderPool>,
     registry: Option<&std::sync::Arc<InflateRegistry>>,
+    progress: Option<&std::sync::Arc<ReadProgress>>,
     mut on_fragment: F,
 ) -> Result<u64, InputError>
 where
     P: AsRef<Path>,
     F: for<'a> FnMut(BorrowedSequenceFragment<'a>) -> Result<(), InputError>,
 {
-    let path = path.as_ref();
+    // Records are counted from the ids their fragments carry, since a record
+    // is emitted only once it has been read whole. A record that yields no
+    // fragment is counted with the next one that does, and the parser's own
+    // count makes the total exact when the file ends.
+    let mut counted = 0u64;
+    let records = parse_input_file(
+        path.as_ref(),
+        source_id,
+        min_len,
+        inflate_workers,
+        pool,
+        registry,
+        progress,
+        &mut |fragment: BorrowedSequenceFragment<'_>| {
+            if let Some(progress) = progress {
+                let read = fragment.record_id.saturating_sub(counted);
+                if read >= RECORDS_PER_REPORT {
+                    progress.add_records(read);
+                    counted = fragment.record_id;
+                }
+            }
+            on_fragment(fragment)
+        },
+    )?;
+    if let Some(progress) = progress {
+        progress.add_records(records.saturating_sub(counted));
+    }
+    Ok(records)
+}
+
+/// Opens the file at `path`, tells how it is compressed, and parses it.
+#[allow(clippy::too_many_arguments)]
+fn parse_input_file<F>(
+    path: &Path,
+    source_id: u32,
+    min_len: usize,
+    inflate_workers: usize,
+    pool: Option<&rapidgzip_core::DecoderPool>,
+    registry: Option<&std::sync::Arc<InflateRegistry>>,
+    progress: Option<&std::sync::Arc<ReadProgress>>,
+    on_fragment: &mut F,
+) -> Result<u64, InputError>
+where
+    F: for<'a> FnMut(BorrowedSequenceFragment<'a>) -> Result<(), InputError>,
+{
     let io_error = |source| InputError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let mut file = fs::File::open(path).map_err(io_error)?;
+    let file = fs::File::open(path).map_err(io_error)?;
+    let mut file = CountedFile::new(file, progress.cloned());
     // Compression is told by the first bytes rather than the name, so a
     // misnamed file still reads and a compressed one never reaches the format
     // sniffer as binary.
@@ -187,14 +337,13 @@ where
             // members decode block-parallel, and plain single-member gzip
             // decodes through speculative mid-stream splits. Measured at
             // parity with the retired dedicated BGZF reader over three
-            // interleaved pairs. It opens the file afresh, so the bytes read
-            // above need no putting back.
+            // interleaved pairs.
             let large_enough = file
                 .metadata()
                 .map(|meta| meta.len() >= PARALLEL_INFLATE_MIN_COMPRESSED_BYTES)
                 .unwrap_or(false);
             if inflate_workers > 1 && large_enough && !sequential_inflate_diagnostic() {
-                open_parallel_gzip_reader(path, inflate_workers, pool, registry)?
+                open_parallel_gzip_reader(path, file, magic, inflate_workers, pool, registry)?
             } else {
                 Box::new(MultiGzDecoder::new(rewound(magic, file)))
             }
@@ -217,7 +366,7 @@ where
                     let reader =
                         ThreadedZstdReader::spawn(rewound(magic, file), ZSTD_CHUNK_BYTES, claim)
                             .map_err(io_error)?;
-                    return parse_input_reader(path, reader, source_id, min_len, &mut on_fragment);
+                    return parse_input_reader(path, reader, source_id, min_len, on_fragment);
                 }
                 None => Box::new(zstd_decoder(rewound(magic, file)).map_err(io_error)?),
             }
@@ -230,7 +379,7 @@ where
         }
     };
     let reader = BufReader::with_capacity(1024 * 1024, input);
-    parse_input_reader(path, reader, source_id, min_len, &mut on_fragment)
+    parse_input_reader(path, reader, source_id, min_len, on_fragment)
 }
 
 /// How an input file is compressed, as its first bytes tell.
@@ -277,7 +426,7 @@ fn fill_from(reader: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 
 /// The bytes read to identify a file, put back in front of the rest of it.
 /// A pipe cannot seek, and process substitution hands over a pipe.
-fn rewound(magic: &[u8], file: fs::File) -> impl Read + Send + 'static {
+fn rewound<R: Read + Send + 'static>(magic: &[u8], file: R) -> impl Read + Send + 'static {
     std::io::Cursor::new(magic.to_vec()).chain(file)
 }
 
@@ -805,8 +954,13 @@ impl Drop for RegisteredReader {
 /// serial decoder is bound to walk alone at roughly 150 MB/s of compressed
 /// input -- scales with the worker budget. The returned reader yields exactly
 /// the bytes `MultiGzDecoder` would.
+///
+/// `magic` holds the bytes already read from `file`, needed again only when
+/// the file is not a regular one and so decodes as a stream.
 fn open_parallel_gzip_reader(
     path: &Path,
+    file: CountedFile,
+    magic: &[u8],
     inflate_workers: usize,
     pool: Option<&rapidgzip_core::DecoderPool>,
     registry: Option<&std::sync::Arc<InflateRegistry>>,
@@ -826,11 +980,18 @@ fn open_parallel_gzip_reader(
     if let Some(pool) = pool {
         builder = builder.decoder_pool(pool.clone());
     }
-    let reader = builder
+    let decoder = builder
         .build()
-        .map_err(|error| build_error(format!("rapidgzip configuration: {error}")))?
-        .open(path)
-        .map_err(|error| build_error(format!("rapidgzip open: {error}")))?;
+        .map_err(|error| build_error(format!("rapidgzip configuration: {error}")))?;
+    // As `Decoder::open` does, but on the file already open, whose reads are
+    // counted: a regular file decodes positionally, anything else as a stream.
+    let positional = file.metadata().is_ok_and(|meta| meta.file_type().is_file());
+    let reader = if positional {
+        decoder.reader(file)
+    } else {
+        decoder.stream_reader(rewound(magic, file))
+    }
+    .map_err(|error| build_error(format!("rapidgzip open: {error}")))?;
     Ok(match registry {
         None => Box::new(reader),
         Some(registry) => {
@@ -1665,5 +1826,105 @@ mod tests {
                 let _ = fs::remove_file(&fifo);
             }
         }
+    }
+
+    /// About `bytes` of FASTA in one-line records of random symbols from a
+    /// 64-letter alphabet, which no compressor shrinks below three quarters.
+    fn incompressible_fasta(bytes: usize, seed: u64) -> Vec<u8> {
+        const SYMBOLS: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut state = seed | 1;
+        let mut text = Vec::with_capacity(bytes + 128);
+        let mut record = 0u64;
+        while text.len() < bytes {
+            record += 1;
+            text.extend_from_slice(format!(">r{record}\n").as_bytes());
+            for _ in 0..100 {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                text.push(SYMBOLS[(state >> 58) as usize]);
+            }
+            text.push(b'\n');
+        }
+        text
+    }
+
+    #[test]
+    fn progress_counts_each_byte_and_record_once() {
+        let plain = incompressible_fasta(7 << 20, 11);
+        let (expected_records, expected) = parse_memory(&plain);
+        // Stored blocks keep the gzip file as large as the text.
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::none());
+        gzip.write_all(&plain).unwrap();
+        let gzip = gzip.finish().unwrap();
+        let zstd = zstd::stream::encode_all(&plain[..], 1).unwrap();
+        // Large enough for rapidgzip's positional reads and for a zstd decode
+        // thread, so that every way of reading a file is counted.
+        for compressed in [&gzip, &zstd] {
+            assert!(compressed.len() as u64 >= PARALLEL_INFLATE_MIN_COMPRESSED_BYTES);
+        }
+        assert!(expected_records > 2 * RECORDS_PER_REPORT);
+        for (name, bytes) in [("plain", &plain), ("gzip", &gzip), ("zstd", &zstd)] {
+            let path = temp_input(&format!("progress-{name}"), bytes);
+            for workers in [1, 4] {
+                let progress = std::sync::Arc::new(ReadProgress::default());
+                let mut out = Vec::new();
+                let records = parse_fragments_borrowed_with_registry(
+                    &path,
+                    7,
+                    2,
+                    workers,
+                    None,
+                    None,
+                    Some(&progress),
+                    |f| {
+                        out.push((f.source_id, f.record_id, f.offset, f.seq.to_vec()));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                let case = format!("{name}, {workers} worker(s)");
+                assert_eq!(records, expected_records, "{case}");
+                assert!(out == expected, "{case}: fragments differ");
+                assert_eq!(progress.bytes(), bytes.len() as u64, "{case}");
+                assert_eq!(progress.records(), records, "{case}");
+            }
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn overlapping_reads_count_once() {
+        let bytes = (0..1_000_000u32).map(|i| i as u8).collect::<Vec<_>>();
+        let path = temp_input("progress-overlapping", &bytes);
+        let progress = std::sync::Arc::new(ReadProgress::default());
+        let mut file = CountedFile::new(
+            fs::File::open(&path).unwrap(),
+            Some(std::sync::Arc::clone(&progress)),
+        );
+        // The magic number is read in sequence, and then again in place.
+        fill_from(&mut file, &mut [0u8; MAGIC_BYTES]).unwrap();
+        assert_eq!(progress.bytes(), MAGIC_BYTES as u64);
+        let file = &file;
+        std::thread::scope(|scope| {
+            for thread in 0..4u64 {
+                scope.spawn(move || {
+                    let mut buffer = vec![0u8; 70_000];
+                    let mut offset = thread * 1000;
+                    loop {
+                        let read =
+                            rapidgzip_core::ReadAt::read_at(file, offset, &mut buffer).unwrap();
+                        if read == 0 {
+                            break;
+                        }
+                        // Each step starts inside the last one.
+                        offset += read as u64 / 2 + 1;
+                    }
+                });
+            }
+        });
+        assert_eq!(progress.bytes(), bytes.len() as u64);
+        let _ = fs::remove_file(path);
     }
 }

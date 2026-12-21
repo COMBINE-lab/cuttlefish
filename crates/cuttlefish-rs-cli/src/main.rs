@@ -123,6 +123,7 @@ where
 
     match command.to_ascii_lowercase().as_str() {
         "build" => {
+            let run_start = Instant::now();
             // `--help` is a satisfied request, not an error: exit 0 like the
             // other subcommands do.
             let mut params = match parse_build(args) {
@@ -229,9 +230,19 @@ where
                     build.output_path.display()
                 );
             }
+            let build_elapsed = build_start.elapsed();
             eprintln!(
                 "cuttlefish: graph build completed in {:.3}s",
-                build_start.elapsed().as_secs_f64()
+                build_elapsed.as_secs_f64()
+            );
+            // The phase timers above leave out each other and the setup, which
+            // includes the intermediate-compression probe.
+            eprintln!(
+                "cuttlefish: total wall time {:.3}s (setup {:.3}s, partition {:.3}s, graph build {:.3}s)",
+                run_start.elapsed().as_secs_f64(),
+                partition_start.duration_since(run_start).as_secs_f64(),
+                partition_elapsed.as_secs_f64(),
+                build_elapsed.as_secs_f64(),
             );
             // The build path has already flushed its output files. Exiting here
             // lets the OS reclaim large graph buffers instead of spending wall

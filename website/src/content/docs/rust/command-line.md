@@ -134,6 +134,28 @@ storage.
 
 The setting never changes the graph, only how the intermediates are stored.
 
+### Progress and timing
+
+While partitioning, the build reports every 15 seconds how much input it has
+read, with the records read and the average rate:
+
+```text
+cuttlefish: partition read 8.25 GB of 15.04 GB (54%), 25341952 record(s), in 15.0s (550.3 MB/s)
+```
+
+The share of the total appears only when every input is a regular file; a
+pipe's size is not known until it ends. Sizes and rates are of the input files
+as stored, so a compressed input counts its compressed bytes. A partition that
+ends within 15 seconds prints no report.
+
+The build ends with its total wall time and the setup, partition and graph
+build times that make it up. Setup includes the storage timing that
+`--compress-intermediates auto` does:
+
+```text
+cuttlefish: total wall time 180.094s (setup 0.553s, partition 33.087s, graph build 146.454s)
+```
+
 ## `cuttlefish compare`
 
 ```text

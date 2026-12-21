@@ -8,8 +8,7 @@ use crate::buckets::{BucketEmitStats, SharedBucketEmitter, SharedBucketSink};
 use crate::dna::{ascii_base_bits, valid_ascii_base_bits};
 use crate::hash::wyhash_u64;
 use crate::input::{
-    BorrowedSequenceFragment, InputError, expand_input_paths, parse_fragments,
-    parse_fragments_borrowed,
+    BorrowedSequenceFragment, InputError, ReadProgress, expand_input_paths, parse_fragments,
 };
 use crate::params::{BuildParams, ParamError};
 use std::path::{Path, PathBuf};
@@ -401,12 +400,13 @@ fn emit_uncolored_streamed_weak_superkmer_buckets<const K: usize>(
     });
     let pool = BatchPool::new(buffers, readers);
     let next_source = AtomicUsize::new(0);
+    // Each size is read once, for both the order and the progress total.
+    let sizes = input_sizes(paths);
     let mut work_order = (0..paths.len()).collect::<Vec<_>>();
-    work_order.sort_unstable_by_key(|&offset| {
-        std::cmp::Reverse(paths[offset].metadata().map_or(0, |meta| meta.len()))
-    });
+    work_order.sort_unstable_by_key(|&offset| std::cmp::Reverse(sizes[offset].unwrap_or(0)));
 
     let started = Instant::now();
+    let (progress, reporter) = report_progress(&sizes);
     let mut emitters = Vec::with_capacity(workers);
     std::thread::scope(|scope| {
         let _gate_release = ShardingGateRelease {
@@ -477,6 +477,7 @@ fn emit_uncolored_streamed_weak_superkmer_buckets<const K: usize>(
             let work_order = &work_order;
             let registry = &registry;
             let inflate_pool = &inflate_pool;
+            let progress = &progress;
             reader_handles.push(scope.spawn(move || {
                 let result = (|| -> Result<(u64, usize), PartitionRunError> {
                     let mut records = 0u64;
@@ -498,6 +499,7 @@ fn emit_uncolored_streamed_weak_superkmer_buckets<const K: usize>(
                             inflate_workers,
                             inflate_pool.as_ref(),
                             registry.as_ref(),
+                            Some(progress),
                             |fragment| {
                                 batch.push(fragment);
                                 if batch.is_full() {
@@ -556,6 +558,7 @@ fn emit_uncolored_streamed_weak_superkmer_buckets<const K: usize>(
         }
         Ok::<(), PartitionRunError>(())
     })?;
+    drop(reporter);
     if let (Some(running), Some(registry)) = (broker, registry.as_ref()) {
         let consumer_work = gate.meter.work();
         let (producer_nanos, producer_bytes) = registry.cumulative_work();
@@ -614,14 +617,15 @@ fn emit_uncolored_direct_weak_superkmer_buckets<const K: usize>(
     {
         let (source_start, window) = (0, paths);
         let started = Instant::now();
+        // Each size is read once, for both the order and the progress total.
+        let sizes = input_sizes(window);
         let mut work_order = (0..window.len()).collect::<Vec<_>>();
-        work_order.sort_unstable_by_key(|&offset| {
-            std::cmp::Reverse(window[offset].metadata().map_or(0, |meta| meta.len()))
-        });
+        work_order.sort_unstable_by_key(|&offset| std::cmp::Reverse(sizes[offset].unwrap_or(0)));
         let next_source = AtomicUsize::new(0);
         let workers = params.partition_workers(window.len());
         eprintln!("cuttlefish: uncolored partition using {workers} worker(s)");
         let mut emitters = Vec::with_capacity(workers);
+        let (progress, reporter) = report_progress(&sizes);
 
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
@@ -629,6 +633,7 @@ fn emit_uncolored_direct_weak_superkmer_buckets<const K: usize>(
                 let sink = Arc::clone(&sink);
                 let next_source = &next_source;
                 let work_order = &work_order;
+                let progress = &progress;
                 handles.push(scope.spawn(move || {
                     let mut worker_stats = PartitionStats::new(graph_count);
                     let mut elapsed = Duration::ZERO;
@@ -642,10 +647,14 @@ fn emit_uncolored_direct_weak_superkmer_buckets<const K: usize>(
                         };
                         let source_id = u32::try_from(source_start + offset + 1)
                             .map_err(|_| PartitionRunError::TooManySources)?;
-                        match parse_fragments_borrowed(
+                        match crate::input::parse_fragments_borrowed_with_registry(
                             &window[offset],
                             source_id,
                             K + 1,
+                            1,
+                            None,
+                            None,
+                            Some(progress),
                             |fragment| {
                                 let fragment_started = Instant::now();
                                 emit_fragment_seq_weak_superkmer_buckets::<K, InputError>(
@@ -692,6 +701,7 @@ fn emit_uncolored_direct_weak_superkmer_buckets<const K: usize>(
             }
             Ok::<_, PartitionRunError>(())
         })?;
+        drop(reporter);
         parse_elapsed += started.elapsed();
         sink.flush_uncolored_emitters(emitters)?;
     }
@@ -925,6 +935,7 @@ fn emit_colored_weak_superkmer_buckets<const K: usize>(
             },
         );
         let mut emitters = Vec::with_capacity(workers);
+        let (progress, reporter) = report_progress(&input_sizes(window));
         std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..workers {
@@ -936,6 +947,7 @@ fn emit_colored_weak_superkmer_buckets<const K: usize>(
                 let window_flush_nanos = &window_flush_nanos;
                 let window_count = &window_count;
                 let inflate_pool = &inflate_pool;
+                let progress = &progress;
                 handles.push(scope.spawn(move || {
                     let mut worker_stats = PartitionStats::new(graph_count);
                     let mut elapsed = Duration::ZERO;
@@ -991,6 +1003,7 @@ fn emit_colored_weak_superkmer_buckets<const K: usize>(
                             inflate_workers,
                             inflate_pool.as_ref(),
                             None,
+                            Some(progress),
                             |fragment| {
                                 let started = Instant::now();
                                 emit_fragment_seq_weak_superkmer_buckets::<K, InputError>(
@@ -1051,6 +1064,7 @@ fn emit_colored_weak_superkmer_buckets<const K: usize>(
             }
             Ok::<_, PartitionRunError>(())
         })?;
+        drop(reporter);
         parse_elapsed += parse_started.elapsed();
         eprintln!(
             "cuttlefish: colored partition worker detail: parse-only {:.3}s, drain {:.3}s, barrier wait {:.3}s (worker-seconds)",
@@ -1231,6 +1245,121 @@ impl BatchPool {
 impl Default for PartitionFragmentBatch {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// How often a partition run reports how much input it has read.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Each input's size when it is a regular file. A pipe's size is not known
+/// until it ends, and an input that cannot be inspected has none.
+fn input_sizes(paths: &[PathBuf]) -> Vec<Option<u64>> {
+    paths
+        .iter()
+        .map(|path| {
+            std::fs::metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .map(|meta| meta.len())
+        })
+        .collect()
+}
+
+/// Starts reporting a partition run's progress through input of the given
+/// sizes, which come to a known total only when every one is known.
+fn report_progress(sizes: &[Option<u64>]) -> (Arc<ReadProgress>, ProgressReporter) {
+    let progress = Arc::new(ReadProgress::default());
+    let reporter = ProgressReporter::start(
+        Arc::clone(&progress),
+        sizes.iter().copied().sum(),
+        PROGRESS_INTERVAL,
+        |line| eprintln!("{line}"),
+    );
+    (progress, reporter)
+}
+
+/// Reports a partition run's read progress every interval until dropped.
+///
+/// The reports come from a thread of their own, so that one arrives even
+/// while every reader is waiting on slow storage.
+struct ProgressReporter {
+    /// Nothing is sent on it: dropping it stops the reports.
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ProgressReporter {
+    fn start(
+        progress: Arc<ReadProgress>,
+        total: Option<u64>,
+        interval: Duration,
+        mut report: impl FnMut(String) + Send + 'static,
+    ) -> Self {
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("cf3rs-progress".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    stopped.recv_timeout(interval)
+                {
+                    report(progress_line(
+                        progress.bytes(),
+                        progress.records(),
+                        total,
+                        started.elapsed(),
+                    ));
+                }
+            })
+            .map_err(|error| eprintln!("cuttlefish: progress reports disabled: {error}"))
+            .ok();
+        Self {
+            stop: Some(stop),
+            thread,
+        }
+    }
+}
+
+impl Drop for ProgressReporter {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// One progress report: the input read so far, against the total when known,
+/// with the average rate since reading began.
+fn progress_line(bytes: u64, records: u64, total: Option<u64>, elapsed: Duration) -> String {
+    let read = match total {
+        Some(total) if total > 0 => format!(
+            "{} of {} ({}%)",
+            decimal_bytes(bytes),
+            decimal_bytes(total),
+            (u128::from(bytes) * 100 / u128::from(total)).min(100)
+        ),
+        _ => decimal_bytes(bytes),
+    };
+    let seconds = elapsed.as_secs_f64();
+    let rate = if seconds > 0.0 {
+        bytes as f64 / seconds
+    } else {
+        0.0
+    };
+    format!(
+        "cuttlefish: partition read {read}, {records} record(s), in {seconds:.1}s ({}/s)",
+        decimal_bytes(rate as u64)
+    )
+}
+
+/// A byte count in decimal units, as storage rates are usually given.
+fn decimal_bytes(bytes: u64) -> String {
+    match bytes {
+        1_000_000_000.. => format!("{:.2} GB", bytes as f64 / 1e9),
+        1_000_000.. => format!("{:.1} MB", bytes as f64 / 1e6),
+        1_000.. => format!("{:.1} kB", bytes as f64 / 1e3),
+        _ => format!("{bytes} B"),
     }
 }
 
@@ -1999,5 +2128,91 @@ mod tests {
         assert_eq!(streamed.buckets.bytes_written, direct.buckets.bytes_written);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn progress_lines_give_a_share_only_of_a_known_total() {
+        let elapsed = Duration::from_secs(50);
+        assert_eq!(
+            progress_line(6_210_000_000, 1_234_567, Some(15_020_000_000), elapsed),
+            "cuttlefish: partition read 6.21 GB of 15.02 GB (41%), 1234567 record(s), in 50.0s (124.2 MB/s)"
+        );
+        assert_eq!(
+            progress_line(6_210_000_000, 1_234_567, None, elapsed),
+            "cuttlefish: partition read 6.21 GB, 1234567 record(s), in 50.0s (124.2 MB/s)"
+        );
+        // An input that grew after it was measured.
+        assert!(progress_line(20, 0, Some(10), elapsed).contains(" (100%), "));
+        assert_eq!(
+            progress_line(0, 0, Some(0), Duration::ZERO),
+            "cuttlefish: partition read 0 B, 0 record(s), in 0.0s (0 B/s)"
+        );
+    }
+
+    #[test]
+    fn byte_counts_are_given_in_decimal_units() {
+        assert_eq!(decimal_bytes(999), "999 B");
+        assert_eq!(decimal_bytes(1_500), "1.5 kB");
+        assert_eq!(decimal_bytes(118_300_000), "118.3 MB");
+        assert_eq!(decimal_bytes(15_020_000_000), "15.02 GB");
+    }
+
+    #[test]
+    fn input_total_is_known_only_when_every_input_is_a_regular_file() {
+        let dir = std::env::temp_dir().join(format!("cf3rs-input-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (first, second) = (dir.join("first.fa"), dir.join("second.fa"));
+        std::fs::write(&first, b">r\nACGT\n").unwrap();
+        std::fs::write(&second, b">s\nAC\n").unwrap();
+        let sizes = input_sizes(&[first.clone(), second]);
+        assert_eq!(sizes, [Some(8), Some(6)]);
+        assert_eq!(sizes.into_iter().sum::<Option<u64>>(), Some(14));
+        // A directory is no regular file, as a pipe is not, and a missing
+        // input has no size at all.
+        let sizes = input_sizes(&[first, dir.clone(), dir.join("missing.fa")]);
+        assert_eq!(sizes, [Some(8), None, None]);
+        assert_eq!(sizes.into_iter().sum::<Option<u64>>(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn progress_reporter_reports_until_dropped() {
+        let progress = Arc::new(ReadProgress::default());
+        progress.add_bytes(1_234);
+        let (sender, lines) = std::sync::mpsc::channel();
+        let reporter = ProgressReporter::start(
+            Arc::clone(&progress),
+            Some(2_468),
+            Duration::from_millis(5),
+            move |line| {
+                let _ = sender.send(line);
+            },
+        );
+        let first = lines.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(
+            first
+                .starts_with("cuttlefish: partition read 1.2 kB of 2.5 kB (50%), 0 record(s), in "),
+            "{first}"
+        );
+        drop(reporter);
+        // The thread has ended, taking its end of the channel with it.
+        while lines.try_recv().is_ok() {}
+        assert_eq!(
+            lines.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn dropping_a_progress_reporter_stops_it_at_once() {
+        let started = Instant::now();
+        drop(ProgressReporter::start(
+            Arc::new(ReadProgress::default()),
+            None,
+            Duration::from_secs(3600),
+            |_| {},
+        ));
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 }

@@ -54,6 +54,20 @@ and is called out in the changelog. Read the repository through
 [`cuttlefish colors`](../colors/) — or through `metadata.tsv` and
 `manifest.tsv` rather than by assuming shard names.
 
+## Output size
+
+The FASTA can be larger than the input in some instances. Each string carries
+*k* − 1 bases beyond its *k*-mers, and a unitig ends wherever the graph
+branches. A pangenome branches at nearly every variant, so its unitigs are short
+and pay that overhead many times. An input of longer records pays it fewer
+times, and so can be the smaller of the two.
+
+Formally, the unitigs are one spectrum-preserving string set (SPSS), a set of
+strings holding exactly the graph's *k*-mers, and an SPSS with fewer, longer
+strings is smaller. Cuttlefish 3 writes maximal unitigs only: Cuttlefish 2's
+`--path-cover`, which writes a maximal path cover in their place, has no
+counterpart here yet.
+
 ## Working directory
 
 The working directory holds the build's external-memory intermediates —

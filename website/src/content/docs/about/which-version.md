@@ -41,6 +41,7 @@ to which one you want.
 | Reads (FASTQ) | no | yes | yes |
 | FASTA output | yes | yes | yes |
 | GFA output | yes | no | no |
+| Path cover (`--path-cover`) | no | yes | no |
 | Colored graphs | per-unitig, via GFA paths | no | positional |
 | Max *k* | 127 (255 from source) | 127 (255 from source) | 63 |
 

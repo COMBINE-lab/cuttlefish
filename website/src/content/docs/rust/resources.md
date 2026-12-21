@@ -35,6 +35,17 @@ input size alone. Put it on **fast local storage** where possible — the
 intermediates are written and re-read at every phase boundary, so working-
 directory bandwidth is often what bounds a large run.
 
+As a rough scale, an uncolored *k* = 63 build of a 15 Gbp human pangenome
+writes about 100 GB intermediates, and its working directory peaks near 60 GB.
+A network filesystem, for example over a 1 Gb/s link, can make such a build
+several times slower, with the CPUs sitting mostly idle.
+
+Use node-local disk where a cluster offers it. `/dev/shm` also works on a node
+with memory to spare, but its files are held in RAM on top of the build's own
+memory, and on a cluster they usually count against the job's allocation. A
+failed run's leftovers there keep occupying memory until
+[`cuttlefish cleanup`](../cleanup/) removes them.
+
 The default is the system temporary directory, which on many clusters is small
 or on a shared filesystem. Set it explicitly for anything but a toy run.
 

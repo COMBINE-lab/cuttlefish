@@ -23,7 +23,7 @@ impl Drop for TestDirectory {
 fn record(offset: u64, reverse: bool, is_cycle: bool) -> MaterializedStitchedCoordRecord {
     MaterializedStitchedCoordRecord {
         path_id: (1 << 61) + 17,
-        rank: 23,
+        rank: MAX_PATH_RANK,
         label_offset: offset,
         label_len: 31,
         reverse,
@@ -34,7 +34,7 @@ fn record(offset: u64, reverse: bool, is_cycle: bool) -> MaterializedStitchedCoo
 }
 
 #[test]
-fn materialized_offsets_round_trip_across_u32_and_u46_boundaries() {
+fn materialized_offsets_and_ranks_round_trip_across_their_boundaries() {
     let path = Path::new("offset-round-trip");
     for offset in [
         0,
@@ -44,41 +44,70 @@ fn materialized_offsets_round_trip_across_u32_and_u46_boundaries() {
         4_561_650_435,
         LoadedMaterializedStitchedCoordRecord::MAX_LABEL_OFFSET,
     ] {
-        for flags in 0..4 {
-            for color_index in [17, u32::MAX] {
-                let mut input = record(offset, flags & 1 != 0, flags & 2 != 0);
-                input.color_index = color_index;
-                input.color_count = u32::from(color_index != u32::MAX);
-                let encoded = encoded_materialized_stitched_coord_record(input, path).unwrap();
-                assert_eq!(encoded.len(), 24);
-                assert_eq!(
-                    decoded_materialized_stitched_coord_record(&encoded, path).unwrap(),
-                    input
-                );
-                // Production loads the native POD layout rather than the test decoder.
-                let loaded = unsafe {
-                    std::ptr::read_unaligned(
-                        encoded
-                            .as_ptr()
-                            .cast::<LoadedMaterializedStitchedCoordRecord>(),
-                    )
-                };
-                assert_eq!(loaded.label_offset(), offset);
-                assert_eq!(loaded.reverse(), input.reverse);
-                assert_eq!(loaded.is_cycle(), input.is_cycle);
-                assert_eq!(loaded.path_id, input.path_id);
-                assert_eq!(loaded.color_start, color_index);
-                assert_eq!(loaded.color_count(), input.color_count);
+        // Ranks share the flag bits with the offset's high bits.
+        for rank in [0, 23, u16::MAX as u64, 1 << 16, 69_930, MAX_PATH_RANK] {
+            for flags in 0..4 {
+                for color_index in [17, u32::MAX] {
+                    let mut input = record(offset, flags & 1 != 0, flags & 2 != 0);
+                    input.rank = rank;
+                    input.color_index = color_index;
+                    input.color_count = u32::from(color_index != u32::MAX);
+                    let encoded = encoded_materialized_stitched_coord_record(input, path).unwrap();
+                    assert_eq!(encoded.len(), 24);
+                    assert_eq!(
+                        decoded_materialized_stitched_coord_record(&encoded, path).unwrap(),
+                        input
+                    );
+                    // Production loads the native POD layout rather than the test decoder.
+                    let loaded = unsafe {
+                        std::ptr::read_unaligned(
+                            encoded
+                                .as_ptr()
+                                .cast::<LoadedMaterializedStitchedCoordRecord>(),
+                        )
+                    };
+                    assert_eq!(loaded.label_offset(), offset);
+                    assert_eq!(u64::from(loaded.rank()), rank);
+                    assert_eq!(loaded.reverse(), input.reverse);
+                    assert_eq!(loaded.is_cycle(), input.is_cycle);
+                    assert_eq!(loaded.path_id, input.path_id);
+                    assert_eq!(loaded.color_start, color_index);
+                    assert_eq!(loaded.color_count(), input.color_count);
+                    if color_index == u32::MAX {
+                        // The narrow uncolored layout keeps every bit but the
+                        // color fields.
+                        let mut narrow = Vec::new();
+                        narrow_materialized_coord_records(&encoded, &mut narrow);
+                        let widened = widened_materialized_coord_record(
+                            narrow.as_slice().try_into().unwrap(),
+                        );
+                        assert_eq!(widened, loaded);
+                    }
+                }
             }
         }
     }
-    for offset in [1 << 46, u64::MAX] {
+    for offset in [1 << 38, 1 << 46, u64::MAX] {
         let error = encoded_materialized_stitched_coord_record(record(offset, false, false), path)
             .unwrap_err()
             .to_string();
         assert!(error.contains("offset-round-trip"));
         assert!(error.contains(&offset.to_string()));
-        assert!(error.contains("46-bit maximum"));
+        assert!(error.contains("38-bit maximum"));
+    }
+    for rank in [MAX_PATH_RANK + 1, u64::MAX] {
+        let mut input = record(0, false, false);
+        input.rank = rank;
+        let error = encoded_materialized_stitched_coord_record(input, path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("offset-round-trip"));
+        assert!(error.contains(&rank.to_string()));
+        assert!(error.contains("24-bit maximum"));
+        assert!(
+            LoadedMaterializedStitchedCoordRecord::new(17, rank, 0, 31, false, false, u32::MAX, 0)
+                .is_none()
+        );
     }
 }
 
@@ -86,34 +115,41 @@ fn materialized_offsets_round_trip_across_u32_and_u46_boundaries() {
 fn materialized_offset_rebasing_carries_without_changing_flags() {
     let path = Path::new("offset-rebase");
     for flags in 0..4 {
+        // A rank past 16 bits, whose high bits share the flags with the
+        // offset's.
+        let rank = MAX_PATH_RANK - 5;
         let mut loaded = LoadedMaterializedStitchedCoordRecord::new(
             17,
-            23,
+            rank,
             u32::MAX - 2,
             31,
             flags & 1 != 0,
             flags & 2 != 0,
             u32::MAX,
             0,
-        );
+        )
+        .unwrap();
         loaded.rebase_label_offset(7, path).unwrap();
         assert_eq!(loaded.label_offset(), (1 << 32) + 4);
         loaded.rebase_label_offset(1 << 32, path).unwrap();
         assert_eq!(loaded.label_offset(), (2 << 32) + 4);
+        loaded.rebase_label_offset((1 << 37) - 1, path).unwrap();
+        assert_eq!(loaded.label_offset(), (1 << 37) + (2 << 32) + 3);
+        assert_eq!(u64::from(loaded.rank()), rank);
         assert_eq!(loaded.reverse(), flags & 1 != 0);
         assert_eq!(loaded.is_cycle(), flags & 2 != 0);
         assert_eq!(loaded.color_start, u32::MAX);
         let before = loaded;
-        assert!(loaded.rebase_label_offset(1 << 46, path).is_err());
+        assert!(loaded.rebase_label_offset(1 << 37, path).is_err());
         assert_eq!(loaded, before);
         assert!(loaded.rebase_label_offset(u64::MAX, path).is_err());
         assert_eq!(loaded, before);
     }
     assert_eq!(
-        checked_materialized_label_bytes((1 << 46) - 1, 1, path).unwrap(),
-        1 << 46
+        checked_materialized_label_bytes((1 << 38) - 1, 1, path).unwrap(),
+        1 << 38
     );
-    assert!(checked_materialized_label_bytes(1 << 46, 1, path).is_err());
+    assert!(checked_materialized_label_bytes(1 << 38, 1, path).is_err());
     assert!(checked_materialized_label_bytes(u64::MAX, 1, path).is_err());
 }
 
@@ -129,16 +165,19 @@ fn coord(rank: u64) -> StitchedCoordRecord {
 
 fn tail(rank: u64, label: &[u8], colors: &[UnitigColor]) -> PendingMaterializedBucket {
     PendingMaterializedBucket {
-        records: vec![LoadedMaterializedStitchedCoordRecord::new(
-            17,
-            rank,
-            0,
-            label.len() as u32,
-            false,
-            false,
-            if colors.is_empty() { u32::MAX } else { 0 },
-            colors.len() as u32,
-        )],
+        records: vec![
+            LoadedMaterializedStitchedCoordRecord::new(
+                17,
+                rank,
+                0,
+                label.len() as u32,
+                false,
+                false,
+                if colors.is_empty() { u32::MAX } else { 0 },
+                colors.len() as u32,
+            )
+            .unwrap(),
+        ],
         labels: {
             let mut packed = Vec::new();
             crate::dna::pack_2bit_extend(&mut packed, label);
@@ -230,7 +269,7 @@ fn materialized_writer_checks_limit_before_appending_labels() {
     let directory = TestDirectory::new();
     let mut writer = MaterializedStitchedCoordShardWriter::create(&directory.0, 0, 7).unwrap();
     // A 6-base label packs to 2 bytes, one more than fits.
-    writer.label_bytes = (1 << 46) - 1;
+    writer.label_bytes = (1 << 38) - 1;
     assert!(writer.write_record(&coord(1), b"AACCGG").is_err());
     assert!(
         writer
@@ -367,7 +406,9 @@ fn benchmark_materialized_coordinate_round_trip() {
         .unwrap();
         let load = started.elapsed();
         let started = Instant::now();
-        loaded.records.sort_unstable_by_key(|r| (r.path_id, r.rank));
+        loaded
+            .records
+            .sort_unstable_by_key(|r| (r.path_id, r.rank()));
         let sort = started.elapsed();
         let started = Instant::now();
         let mut bases = 0;
@@ -423,4 +464,49 @@ fn narrow_uncolored_shards_load_like_wide_shards() {
     let narrow = read_materialized_stitched_coord_bucket_file(&narrow).unwrap();
     assert_eq!(wide.records, narrow.records);
     assert_eq!(wide.labels, narrow.labels);
+}
+
+/// A path with more members than a 16-bit rank orders comes out in rank
+/// order, however its records arrive.
+#[test]
+fn path_ranks_past_16_bits_assemble_in_order() {
+    const K: usize = 3;
+    const MEMBERS: usize = 70_000;
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // Neighbouring local unitigs share the k-mer of the vertex between them.
+    let sequence: Vec<u8> = (0..MEMBERS + K)
+        .map(|_| b"ACGT"[(next() >> 62) as usize])
+        .collect();
+    let mut labels = Vec::new();
+    let mut records = Vec::with_capacity(MEMBERS);
+    for rank in 0..MEMBERS {
+        let label_offset = labels.len() as u32;
+        crate::dna::pack_2bit_extend(&mut labels, &sequence[rank..rank + K + 1]);
+        records.push(
+            LoadedMaterializedStitchedCoordRecord::new(
+                17,
+                rank as u64,
+                label_offset,
+                K as u32 + 1,
+                false,
+                false,
+                u32::MAX,
+                0,
+            )
+            .unwrap(),
+        );
+    }
+    for index in (1..records.len()).rev() {
+        records.swap(index, (next() % (index as u64 + 1)) as usize);
+    }
+    let unitigs = reduce_materialized_stitched_coord_bucket::<K>(&mut records, &labels, &[]);
+    assert_eq!(unitigs.len(), 1);
+    let reverse_complement = reverse_complement_label(&sequence);
+    assert_eq!(unitigs[0].label, sequence.min(reverse_complement));
 }

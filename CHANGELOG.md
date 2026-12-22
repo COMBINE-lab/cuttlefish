@@ -58,6 +58,26 @@
   I/O". Multi-threaded builds use buckets unless file descriptors run short;
   without them, the timer reads "color-run write" in colored builds and is
   left out of uncolored ones.
+- A long maximal unitig no longer stops the build. The records that order a
+  maximal unitig's local unitigs gave each one's position 16 bits, as the C++
+  `weight_t` does, so a unitig of more than 65,536 local unitigs failed the
+  build with "malformed stitched coordinate bucket" just after the expansion
+  table was set up, in colored and uncolored builds alike. 3.0 releases
+  panicked a step later instead, with "materialized rank fits C++ weight_t".
+  At k = 31 and the default minimizer length, that is a unitig of about
+  650 kbp: a single random 700 kbp sequence failed, as did 34 random records
+  of up to 5 Mbp. The position now has 24 bits, for about 16.8 million local
+  unitigs, or a unitig of about 170 Mbp at k = 31; a longer one stops the
+  build at expansion with a message that says so. A 16.5 Mbp random sequence
+  with `--min-len 30`, which makes a local unitig of nearly every k-mer,
+  builds as one unitig.
+- To make that room in the 24-byte coordinate record, label offsets within a
+  coordinate bucket go from 46 to 38 bits. These still address 256 GiB of
+  2-bit labels, about 1.1 trillion bases; a bucket is reduced in memory, and
+  one that large would need more than 300 GB for itself alone. The private
+  intermediate formats advance to `CF3SCB4`, `CF3MCB5` and `CF3MCU2`. Details
+  and measurements are in
+  [docs/engineering/long-unitig-ranks.md](docs/engineering/long-unitig-ranks.md).
 - Library users: `InputError` has a new variant, `UnsupportedCompression`, so
   an exhaustive `match` on it needs another arm. Building `cuttlefish-rs` on
   its own now needs a C compiler, for the bundled libzstd; the command-line

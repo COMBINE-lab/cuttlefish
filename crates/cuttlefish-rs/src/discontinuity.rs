@@ -5933,13 +5933,38 @@ struct MaterializedStitchedCoordRecord {
     color_count: u32,
 }
 
+/// Bits a stitched-coordinate record gives a path rank, the position of a
+/// local unitig along its maximal unitig.
+///
+/// C++ keeps the rank in its 16-bit `weight_t`, and so did these records,
+/// which a single random sequence of about 650 kbp outgrows at k = 31: a
+/// maximal unitig there has a local unitig for every 10 or so bases. 24 bits
+/// order about 16.8 million of them.
+const PATH_RANK_BITS: u32 = 24;
+const MAX_PATH_RANK: u64 = (1 << PATH_RANK_BITS) - 1;
+
+#[cold]
+fn path_rank_error(path: &Path, rank: u64) -> SerialCollationError {
+    SerialCollationError::Io {
+        path: path.to_path_buf(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "a maximal unitig is too long: local unitig rank {rank} exceeds the \
+                 {PATH_RANK_BITS}-bit maximum {MAX_PATH_RANK}"
+            ),
+        ),
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LoadedMaterializedStitchedCoordRecord {
     path_id: u64,
     label_offset_low: u32,
     color_start: u32,
-    rank: u16,
+    /// The rank's low 16 bits; the top byte of `flags` holds the rest.
+    rank_low: u16,
     label_len: u16,
     color_count: u16,
     flags: u16,
@@ -5950,14 +5975,36 @@ const _: () = assert!(std::mem::size_of::<LoadedMaterializedStitchedCoordRecord>
 impl LoadedMaterializedStitchedCoordRecord {
     const REVERSE_FLAG: u16 = 1;
     const CYCLE_FLAG: u16 = 1 << 1;
-    // The upper 14 flag bits extend the label offset without growing this
-    // 24-byte native disk/sort record. Offsets address a bucket, not a path.
-    const LABEL_OFFSET_BITS: u32 = 46;
+    // The upper 14 flag bits widen the label offset (bits 2-7) and the rank
+    // (bits 8-15) without growing this 24-byte native disk/sort record.
+    // Offsets address a bucket, not a path, and labels are packed 2 bits per
+    // base, so 38 bits address 2^40 local unitig bases in one bucket.
+    const LABEL_OFFSET_BITS: u32 = 38;
     const MAX_LABEL_OFFSET: u64 = (1 << Self::LABEL_OFFSET_BITS) - 1;
+    const LABEL_OFFSET_HIGH_SHIFT: u32 = 2;
+    const LABEL_OFFSET_HIGH_MASK: u16 =
+        ((1 << (Self::LABEL_OFFSET_BITS - 32)) - 1) << Self::LABEL_OFFSET_HIGH_SHIFT;
+    const RANK_HIGH_SHIFT: u32 = 8;
+
+    /// The flag bits that carry a label offset's and a rank's high bits.
+    #[inline(always)]
+    fn high_bits(label_offset: u64, rank: u64) -> u16 {
+        debug_assert!(label_offset <= Self::MAX_LABEL_OFFSET && rank <= MAX_PATH_RANK);
+        (((label_offset >> 32) as u16) << Self::LABEL_OFFSET_HIGH_SHIFT)
+            | (((rank >> 16) as u16) << Self::RANK_HIGH_SHIFT)
+    }
 
     #[inline(always)]
     fn label_offset(self) -> u64 {
-        u64::from(self.label_offset_low) | (u64::from(self.flags >> 2) << 32)
+        u64::from(self.label_offset_low)
+            | (u64::from(
+                (self.flags & Self::LABEL_OFFSET_HIGH_MASK) >> Self::LABEL_OFFSET_HIGH_SHIFT,
+            ) << 32)
+    }
+
+    #[inline(always)]
+    fn rank(self) -> u32 {
+        u32::from(self.rank_low) | (u32::from(self.flags >> Self::RANK_HIGH_SHIFT) << 16)
     }
 
     #[inline]
@@ -5966,7 +6013,8 @@ impl LoadedMaterializedStitchedCoordRecord {
             return Err(materialized_label_offset_error(path, offset));
         }
         self.label_offset_low = offset as u32;
-        self.flags = (self.flags & 3) | (((offset >> 32) as u16) << 2);
+        self.flags = (self.flags & !Self::LABEL_OFFSET_HIGH_MASK)
+            | (((offset >> 32) as u16) << Self::LABEL_OFFSET_HIGH_SHIFT);
         Ok(())
     }
 
@@ -5999,6 +6047,7 @@ impl LoadedMaterializedStitchedCoordRecord {
         u32::from(self.color_count)
     }
 
+    /// `None` when the rank is past [`MAX_PATH_RANK`].
     #[allow(clippy::too_many_arguments)]
     fn new(
         path_id: u64,
@@ -6009,19 +6058,23 @@ impl LoadedMaterializedStitchedCoordRecord {
         is_cycle: bool,
         color_start: u32,
         color_count: u32,
-    ) -> Self {
-        Self {
+    ) -> Option<Self> {
+        if rank > MAX_PATH_RANK {
+            return None;
+        }
+        Some(Self {
             path_id,
             label_offset_low: label_offset,
             color_start,
-            rank: u16::try_from(rank).expect("materialized rank fits C++ weight_t"),
+            rank_low: rank as u16,
             label_len: u16::try_from(label_len)
                 .expect("materialized label length fits C++ uni_len_t"),
             color_count: u16::try_from(color_count)
                 .expect("materialized color count fits C++ uni_len_t"),
             flags: (u16::from(reverse) * Self::REVERSE_FLAG)
-                | (u16::from(is_cycle) * Self::CYCLE_FLAG),
-        }
+                | (u16::from(is_cycle) * Self::CYCLE_FLAG)
+                | Self::high_bits(0, rank),
+        })
     }
 }
 
@@ -6067,19 +6120,21 @@ struct MaterializedStitchedCoordBucketEntry {
     color_runs: u64,
 }
 
-const STITCH_COORD_MAGIC: &[u8; 8] = b"CF3SCB3\0";
-// V3 stores the high label-offset bits in flags. Reject V2: release writers
-// could already have truncated offsets, even when record lengths look valid.
-const MATERIALIZED_STITCH_COORD_MAGIC: &[u8; 8] = b"CF3MCB4\0";
+// V4 widens the rank to 30 bits. A V3 rank was 16 bits wide.
+const STITCH_COORD_MAGIC: &[u8; 8] = b"CF3SCB4\0";
+// The high label-offset bits are in flags since V3. Reject V2: release
+// writers could already have truncated offsets, even when record lengths look
+// valid. V5 moves the top 8 of those 14 bits to the rank, as does the narrow
+// V2 layout.
+const MATERIALIZED_STITCH_COORD_MAGIC: &[u8; 8] = b"CF3MCB5\0";
 /// Uncolored shards drop the color index and count, which uncolored records
 /// never set, and store only the other 18 bytes of each record.
-const MATERIALIZED_STITCH_COORD_NARROW_MAGIC: &[u8; 8] = b"CF3MCU1\0";
+const MATERIALIZED_STITCH_COORD_NARROW_MAGIC: &[u8; 8] = b"CF3MCU2\0";
 const MATERIALIZED_STITCH_COORD_NARROW_RECORD_LEN: usize = 18;
 const STITCH_COORD_HEADER_LEN: u64 = 32;
-/// Edge path-info record: path id (u64), local unitig index (u32), rank
-/// (u16), flags (u8), and one zero byte. The rank is C++'s `weight_t`; the
-/// materialized record already narrows it to 16 bits, so a wider field only
-/// carried zeros.
+/// Edge path-info record: path id (u64), local unitig index (u32), and
+/// `rank << 2 | cycle << 1 | reverse` (u32). Writers keep the rank within
+/// [`MAX_PATH_RANK`], which the materialized record can hold.
 const STITCH_PATH_INFO_RECORD_LEN: u64 = 16;
 const STITCH_COORD_RECORD_LEN: u64 = 24;
 const MATERIALIZED_STITCH_COORD_SHARD_WRITE_BUFFER: usize = 16 * 1024;
@@ -8774,19 +8829,19 @@ impl MaterializedRecordSink for SharedMaterializedBatch<'_, '_> {
         let label_offset = u32::try_from(bucket.labels.len()).map_err(|_| {
             SerialCollationError::MalformedCoordBucket(self.shared.coord_dir.to_path_buf())
         })?;
+        let materialized = LoadedMaterializedStitchedCoordRecord::new(
+            record.path_id,
+            record.rank,
+            label_offset,
+            label.len() as u32,
+            record.reverse,
+            record.is_cycle,
+            u32::MAX,
+            0,
+        )
+        .ok_or_else(|| path_rank_error(self.shared.coord_dir, record.rank))?;
         crate::dna::pack_2bit_extend(&mut bucket.labels, label);
-        bucket
-            .records
-            .push(LoadedMaterializedStitchedCoordRecord::new(
-                record.path_id,
-                record.rank,
-                label_offset,
-                label.len() as u32,
-                record.reverse,
-                record.is_cycle,
-                u32::MAX,
-                0,
-            ));
+        bucket.records.push(materialized);
         if Self::uncolored_bucket_ready(bucket) {
             self.shared
                 .write_batch(bucket_id, &mut self.buckets[bucket_id])?;
@@ -8809,20 +8864,20 @@ impl MaterializedRecordSink for SharedMaterializedBatch<'_, '_> {
             SerialCollationError::MalformedCoordBucket(self.shared.coord_dir.to_path_buf())
         })?;
         let color_start = bucket.colors.len() as u32;
+        let materialized = LoadedMaterializedStitchedCoordRecord::new(
+            record.path_id,
+            record.rank,
+            label_offset,
+            label.len() as u32,
+            record.reverse,
+            record.is_cycle,
+            color_start,
+            color_count,
+        )
+        .ok_or_else(|| path_rank_error(self.shared.coord_dir, record.rank))?;
         crate::dna::pack_2bit_extend(&mut bucket.labels, label);
         bucket.colors.extend_from_slice(colors);
-        bucket
-            .records
-            .push(LoadedMaterializedStitchedCoordRecord::new(
-                record.path_id,
-                record.rank,
-                label_offset,
-                label.len() as u32,
-                record.reverse,
-                record.is_cycle,
-                color_start,
-                color_count,
-            ));
+        bucket.records.push(materialized);
         if Self::colored_bucket_ready(bucket) {
             self.finish_bucket(bucket_id)?;
         }
@@ -9629,9 +9684,10 @@ impl StitchedCoordShardWriter {
     }
 
     fn write_record(&mut self, record: StitchedCoordRecord) -> Result<(), SerialCollationError> {
-        // A rank past 16 bits is a path longer than C++'s weight_t allows.
+        // Expansion is the first place a path's ranks are known, so a path too
+        // long to order downstream fails here rather than after mapping.
         let encoded = encoded_stitched_coord_record(record)
-            .ok_or_else(|| SerialCollationError::MalformedCoordBucket(self.path.clone()))?;
+            .ok_or_else(|| path_rank_error(&self.path, record.rank))?;
         self.record_buffer.extend_from_slice(&encoded);
         self.records += 1;
         if self.record_buffer.len() >= STITCH_COORD_RECORD_WRITE_BUFFER {
@@ -9703,23 +9759,34 @@ fn stitched_coord_bucket(path_id: u64, bucket_mask: usize) -> usize {
     (xxh3_64(&path_id.to_ne_bytes()) as usize) & bucket_mask
 }
 
+/// `None` when the rank is past [`MAX_PATH_RANK`].
 fn encoded_stitched_coord_record(
     record: StitchedCoordRecord,
 ) -> Option<[u8; STITCH_PATH_INFO_RECORD_LEN as usize]> {
-    let rank = u16::try_from(record.rank).ok()?;
+    if record.rank > MAX_PATH_RANK {
+        return None;
+    }
     let mut bytes = [0u8; STITCH_PATH_INFO_RECORD_LEN as usize];
     bytes[..8].copy_from_slice(&record.path_id.to_le_bytes());
     bytes[8..12].copy_from_slice(&record.unitig_index.to_le_bytes());
-    bytes[12..14].copy_from_slice(&rank.to_le_bytes());
-    let mut flags = 0u8;
+    let mut rank_and_flags = (record.rank as u32) << 2;
     if record.reverse {
-        flags |= STITCH_COORD_REVERSE_FLAG;
+        rank_and_flags |= u32::from(STITCH_COORD_REVERSE_FLAG);
     }
     if record.is_cycle {
-        flags |= STITCH_COORD_CYCLE_FLAG;
+        rank_and_flags |= u32::from(STITCH_COORD_CYCLE_FLAG);
     }
-    bytes[14] = flags;
+    bytes[12..16].copy_from_slice(&rank_and_flags.to_le_bytes());
     Some(bytes)
+}
+
+/// Splits an edge path-info record's last field into its rank and flags, or
+/// `None` for a rank no writer produces.
+#[inline(always)]
+fn decoded_stitched_rank_and_flags(field: [u8; 4]) -> Option<(u64, u8)> {
+    let rank_and_flags = u32::from_le_bytes(field);
+    let rank = u64::from(rank_and_flags >> 2);
+    (rank <= MAX_PATH_RANK).then_some((rank, (rank_and_flags & 3) as u8))
 }
 
 #[inline]
@@ -9732,13 +9799,12 @@ fn encoded_materialized_stitched_coord_record(
     if record.label_offset > LoadedMaterializedStitchedCoordRecord::MAX_LABEL_OFFSET {
         return Err(materialized_label_offset_error(path, record.label_offset));
     }
+    if record.rank > MAX_PATH_RANK {
+        return Err(path_rank_error(path, record.rank));
+    }
     bytes[8..12].copy_from_slice(&(record.label_offset as u32).to_le_bytes());
     bytes[12..16].copy_from_slice(&record.color_index.to_le_bytes());
-    bytes[16..18].copy_from_slice(
-        &u16::try_from(record.rank)
-            .expect("materialized rank fits C++ weight_t")
-            .to_le_bytes(),
-    );
+    bytes[16..18].copy_from_slice(&(record.rank as u16).to_le_bytes());
     bytes[18..20].copy_from_slice(
         &u16::try_from(record.label_len)
             .expect("materialized label length fits C++ uni_len_t")
@@ -9749,7 +9815,8 @@ fn encoded_materialized_stitched_coord_record(
             .expect("materialized color count fits C++ uni_len_t")
             .to_le_bytes(),
     );
-    let mut flags = ((record.label_offset >> 32) as u16) << 2;
+    let mut flags =
+        LoadedMaterializedStitchedCoordRecord::high_bits(record.label_offset, record.rank);
     if record.reverse {
         flags |= LoadedMaterializedStitchedCoordRecord::REVERSE_FLAG;
     }
@@ -9991,7 +10058,7 @@ fn reduce_materialized_groups_to_direct_fasta<const K: usize>(
                     let started = Instant::now();
                     shard
                         .records
-                        .sort_unstable_by_key(|record| (record.path_id, record.rank));
+                        .sort_unstable_by_key(|record| (record.path_id, record.rank()));
                     let elapsed_ns = started.elapsed().as_nanos() as u64;
                     sort_ns.fetch_add(elapsed_ns, Ordering::Relaxed);
                     max_sort_ns = max_sort_ns.max(elapsed_ns);
@@ -10336,7 +10403,7 @@ fn widened_materialized_coord_record(
         path_id: u64::from_le_bytes(narrow[..8].try_into().expect("u64 path field")),
         label_offset_low: u32::from_le_bytes(narrow[8..12].try_into().expect("u32 offset field")),
         color_start: u32::MAX,
-        rank: u16_at(12),
+        rank_low: u16_at(12),
         label_len: u16_at(14),
         color_count: 0,
         flags: u16_at(16),
@@ -10573,7 +10640,7 @@ fn reduce_materialized_stitched_coord_bucket_with<const K: usize, F>(
     }
 
     if !materialized_stitched_coord_records_are_ordered(records) {
-        records.sort_by_key(|record| (record.path_id, record.rank));
+        records.sort_by_key(|record| (record.path_id, record.rank()));
     }
     reduce_sorted_materialized_stitched_coord_bucket_with::<K, _>(
         records, labels, color_runs, emit,
@@ -10606,7 +10673,10 @@ fn reduce_sorted_materialized_stitched_coord_bucket_with<const K: usize, F>(
 
         label.clear();
         colors.clear();
-        if end - start == 2 && !is_cycle && records[start].rank == 0 && records[start + 1].rank == 0
+        if end - start == 2
+            && !is_cycle
+            && records[start].rank() == 0
+            && records[start + 1].rank() == 0
         {
             for (idx, record) in records[start..end].iter().enumerate() {
                 let label_start = record.label_offset() as usize;
@@ -10731,7 +10801,7 @@ fn materialized_stitched_coord_records_are_ordered(
 ) -> bool {
     records
         .windows(2)
-        .all(|pair| (pair[0].path_id, pair[0].rank) <= (pair[1].path_id, pair[1].rank))
+        .all(|pair| (pair[0].path_id, pair[0].rank()) <= (pair[1].path_id, pair[1].rank()))
 }
 
 fn reduce_stitched_coord_bucket_files<const K: usize>(
@@ -10954,20 +11024,19 @@ fn read_stitched_coord_bucket_group_dense(
             let path_id = u64::from_le_bytes(record[..8].try_into().expect("path ID"));
             let unitig_index =
                 u32::from_le_bytes(record[8..12].try_into().expect("local unitig index")) as usize;
-            let rank = u64::from(u16::from_le_bytes(
-                record[12..14].try_into().expect("path rank"),
-            ));
-            let flags = record[14];
+            let decoded = decoded_stitched_rank_and_flags(
+                record[12..16].try_into().expect("path rank and flags"),
+            );
             let Some(slot) = dense.get_mut(unitig_index) else {
                 return Err(SerialCollationError::MalformedCoordBucket(
                     unitig_path.to_path_buf(),
                 ));
             };
-            if slot.rank_and_flags != u64::MAX || record[15] != 0 {
+            let Some((rank, flags)) = decoded.filter(|_| slot.rank_and_flags == u64::MAX) else {
                 return Err(SerialCollationError::MalformedCoordBucket(
                     entry.path.clone(),
                 ));
-            }
+            };
             *slot = DenseLocalPathInfo {
                 path_id,
                 rank_and_flags: (rank << 2)
@@ -10990,15 +11059,9 @@ fn decoded_stitched_coord_record(
     }
     let path_id = u64::from_le_bytes(bytes[..8].try_into().expect("u64 path_id field"));
     let unitig_index = u32::from_le_bytes(bytes[8..12].try_into().expect("u32 unitig field"));
-    let rank = u64::from(u16::from_le_bytes(
-        bytes[12..14].try_into().expect("u16 rank field"),
-    ));
-    let flags = bytes[14];
-    if bytes[15] != 0 {
-        return Err(SerialCollationError::MalformedCoordBucket(
-            path.to_path_buf(),
-        ));
-    }
+    let (rank, flags) =
+        decoded_stitched_rank_and_flags(bytes[12..16].try_into().expect("u32 rank field"))
+            .ok_or_else(|| SerialCollationError::MalformedCoordBucket(path.to_path_buf()))?;
     Ok(StitchedCoordRecord {
         path_id,
         rank,
@@ -14048,14 +14111,15 @@ fn decoded_materialized_stitched_coord_record(
     let path_id = u64::from_le_bytes(bytes[..8].try_into().expect("u64 path_id field"));
     let label_offset = u32::from_le_bytes(bytes[8..12].try_into().expect("u32 label offset field"));
     let color_index = u32::from_le_bytes(bytes[12..16].try_into().expect("u32 color index field"));
-    let rank = u16::from_le_bytes(bytes[16..18].try_into().expect("u16 rank field"));
+    let rank_low = u16::from_le_bytes(bytes[16..18].try_into().expect("u16 rank field"));
     let label_len = u16::from_le_bytes(bytes[18..20].try_into().expect("u16 label length field"));
     let color_count = u16::from_le_bytes(bytes[20..22].try_into().expect("u16 color count field"));
     let flags = u16::from_le_bytes(bytes[22..24].try_into().expect("u16 flags field"));
+    // Flag bits 2-7 are label offset bits 32-37, and bits 8-15 rank bits 16-23.
     Ok(MaterializedStitchedCoordRecord {
         path_id,
-        rank: u64::from(rank),
-        label_offset: u64::from(label_offset) | (u64::from(flags >> 2) << 32),
+        rank: u64::from(rank_low) | (u64::from(flags >> 8) << 16),
+        label_offset: u64::from(label_offset) | (u64::from((flags >> 2) & 0x3f) << 32),
         label_len: u32::from(label_len),
         reverse: flags & LoadedMaterializedStitchedCoordRecord::REVERSE_FLAG != 0,
         is_cycle: flags & LoadedMaterializedStitchedCoordRecord::CYCLE_FLAG != 0,
@@ -14310,8 +14374,10 @@ mod materialized_record_tests {
     #[test]
     fn shared_materialized_batch_flush_thresholds() {
         let full_records = SharedMaterializedBatch::FLUSH_BYTES / STITCH_COORD_RECORD_LEN as usize;
-        let record =
-            || LoadedMaterializedStitchedCoordRecord::new(0, 0, 0, 31, false, false, u32::MAX, 0);
+        let record = || {
+            LoadedMaterializedStitchedCoordRecord::new(0, 0, 0, 31, false, false, u32::MAX, 0)
+                .unwrap()
+        };
         let color = UnitigColor::new(0, crate::state::ColorCoordinate::from_u40(0));
         let full_colors = SharedMaterializedBatch::FLUSH_BYTES / std::mem::size_of::<UnitigColor>();
 
@@ -14492,17 +14558,64 @@ mod materialized_record_tests {
         };
         let encoded = encoded_stitched_coord_record(record).unwrap();
         assert_eq!(encoded.len(), 16);
-        assert!(
-            encoded_stitched_coord_record(StitchedCoordRecord {
-                rank: u64::from(u16::MAX) + 1,
-                ..record
-            })
-            .is_none()
-        );
         assert_eq!(
             decoded_stitched_coord_record(&encoded, Path::new("test.scb")).unwrap(),
             record
         );
+        // Ranks past C++'s 16-bit weight_t, up to what materialized records
+        // hold, with every flag combination.
+        for rank in [u64::from(u16::MAX) + 1, 69_930, MAX_PATH_RANK] {
+            for (reverse, is_cycle) in [(false, false), (true, false), (false, true), (true, true)]
+            {
+                let record = StitchedCoordRecord {
+                    rank,
+                    reverse,
+                    is_cycle,
+                    ..record
+                };
+                let encoded = encoded_stitched_coord_record(record).unwrap();
+                assert_eq!(
+                    decoded_stitched_coord_record(&encoded, Path::new("test.scb")).unwrap(),
+                    record
+                );
+            }
+        }
+        for rank in [MAX_PATH_RANK + 1, u64::MAX] {
+            assert!(
+                encoded_stitched_coord_record(StitchedCoordRecord { rank, ..record }).is_none()
+            );
+        }
+        // A rank field no writer produces marks the bucket malformed.
+        let mut corrupt = encoded;
+        corrupt[12..16].copy_from_slice(&(((MAX_PATH_RANK as u32) + 1) << 2).to_le_bytes());
+        assert!(decoded_stitched_coord_record(&corrupt, Path::new("test.scb")).is_err());
+    }
+
+    #[test]
+    fn stitched_path_info_writer_names_a_too_long_unitig() {
+        let directory = std::env::temp_dir().join(format!(
+            "cf3-rank-limit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir_all(&directory).unwrap();
+        let mut writer = StitchedCoordShardWriter::create(&directory, 0, 3).unwrap();
+        let record = |rank| StitchedCoordRecord {
+            path_id: 17,
+            rank,
+            unitig_index: 5,
+            reverse: false,
+            is_cycle: false,
+        };
+        writer.write_record(record(MAX_PATH_RANK)).unwrap();
+        let error = writer
+            .write_record(record(MAX_PATH_RANK + 1))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("00003.000.scb"), "{error}");
+        assert!(error.contains("maximal unitig is too long"), "{error}");
+        assert!(error.contains(&(MAX_PATH_RANK + 1).to_string()), "{error}");
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

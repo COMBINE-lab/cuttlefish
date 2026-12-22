@@ -24,6 +24,7 @@ should read its entry first.
 | [edge-matrix-containers.md](edge-matrix-containers.md) | The blocked edge matrix's container layout |
 | [issue-63-validation.md](issue-63-validation.md) | Compact wide label offsets: correctness, benchmarks, and 3.0.2 release preparation |
 | [issue-70-analysis.md](issue-70-analysis.md) | HPRCv2 at k = 63 on NFS: where the time went, zstd input, and path cover |
+| [long-unitig-ranks.md](long-unitig-ranks.md) | 24-bit path ranks: why a long maximal unitig failed the build, the new record layouts and their limits |
 | [roadmap.md](roadmap.md) | Original rewrite plan |
 
 ## Measured and reverted — do not re-attempt without new evidence

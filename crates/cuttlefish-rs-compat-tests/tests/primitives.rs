@@ -1867,3 +1867,74 @@ fn intermediate_compression_setting_changes_nothing_but_storage() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+/// A maximal unitig of more than 65,536 local unitigs builds whole, colored
+/// and uncolored.
+///
+/// Collation puts a maximal unitig's local unitigs in order by their rank
+/// along it, and the stitched-coordinate records held that rank in 16 bits,
+/// the width of C++'s `weight_t`. A graph with one long unitig, such as a
+/// random 700 kbp sequence at k = 31, failed after contraction with
+/// "malformed stitched coordinate bucket". With l = k - 1 nearly every k-mer
+/// of a random sequence is a local unitig of its own, so 72 kbp is enough to
+/// take the rank past 16 bits.
+#[test]
+fn unitig_longer_than_a_16_bit_rank_builds_whole() {
+    let root = scratch_prefix("long-unitig");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let sequence: Vec<u8> = (0..72_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            b"ACGT"[(state >> 62) as usize]
+        })
+        .collect();
+    let input = root.join("long.fa");
+    let mut fasta = b">long\n".to_vec();
+    fasta.extend_from_slice(&sequence);
+    fasta.push(b'\n');
+    fs::write(&input, fasta).unwrap();
+
+    for colored in [false, true] {
+        let dir = root.join(if colored { "colored" } else { "uncolored" });
+        fs::create_dir_all(&dir).unwrap();
+        let mut params = BuildParams::new(
+            GraphInput::References,
+            dir.join("out").display().to_string(),
+        );
+        params.k = 21;
+        params.minimizer_len = 20;
+        params.color = colored;
+        params.threads = 2;
+        params.compress_intermediates = IntermediateCompression::Off;
+        params.work_dir = dir.display().to_string();
+        params.seqs = vec![input.display().to_string()];
+        let _build = build_lock();
+        let emitted = emit_weak_superkmer_buckets::<21>(&params, 256).unwrap();
+        let output = if colored {
+            build_colored_from_buckets::<21>(&params, &emitted.buckets.bucket_dir)
+                .unwrap()
+                .output_path
+        } else {
+            let built =
+                build_uncolored_from_buckets::<21>(&params, &emitted.buckets.bucket_dir).unwrap();
+            // Every local unitig but the two at the ends has an edge at each
+            // side, so this says the path has more than 65,536 of them.
+            assert!(
+                built.retained_edges > 2 * (1 << 16),
+                "{} edges",
+                built.retained_edges
+            );
+            built.output_path
+        };
+        assert_eq!(
+            normalized_fasta_labels(&output),
+            vec![canonical_label(&sequence)],
+            "colored: {colored}"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}

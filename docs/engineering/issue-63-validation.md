@@ -18,6 +18,9 @@ label buffer per bucket without widening the record. A direct replacement
 with `u64`, retaining the other fields, would grow this record to 32 bytes.
 Path IDs, rank, lengths, color indices, and color counts retain their widths.
 
+A later change gave the top 8 of those 14 bits to the rank, so offsets now
+have 38 bits; see [long-unitig-ranks.md](long-unitig-ranks.md).
+
 Writers and loaders use checked wide offset arithmetic. Both individual
 records and batch writes preserve high bits. Shard and retained-tail merging
 share the same loader, and disk label ranges are checked before assembly.

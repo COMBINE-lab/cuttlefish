@@ -8,7 +8,8 @@ use crate::buckets::{BucketEmitStats, SharedBucketEmitter, SharedBucketSink};
 use crate::dna::{ascii_base_bits, valid_ascii_base_bits};
 use crate::hash::wyhash_u64;
 use crate::input::{
-    BorrowedSequenceFragment, InputError, ReadProgress, expand_input_paths, parse_fragments,
+    BorrowedSequenceFragment, InputError, InputLayout, ReadProgress, RecordChunk,
+    expand_input_paths, parse_fragments,
 };
 use crate::params::{BuildParams, ParamError};
 use std::path::{Path, PathBuf};
@@ -169,14 +170,545 @@ fn emit_uncolored_windowed_weak_superkmer_buckets<const K: usize>(
     paths: &[PathBuf],
 ) -> Result<PartitionEmissionStats, PartitionRunError> {
     if let Some(readers) = streamed_reader_count(params, paths.len()) {
-        return emit_uncolored_streamed_weak_superkmer_buckets::<K>(
+        return emit_uncolored_chunked_or_streamed_weak_superkmer_buckets::<K>(
             params,
             graph_count,
             paths,
             readers,
+            chunked_partition_plan(params, paths),
         );
     }
     emit_uncolored_direct_weak_superkmer_buckets::<K>(params, graph_count, paths)
+}
+
+/// Runs the chunked partitioner when there is a plan for it, and the streamed
+/// one when there is not or when the input cannot be split after all.
+fn emit_uncolored_chunked_or_streamed_weak_superkmer_buckets<const K: usize>(
+    params: &BuildParams,
+    graph_count: usize,
+    paths: &[PathBuf],
+    readers: usize,
+    plan: Option<Vec<PartitionItem>>,
+) -> Result<PartitionEmissionStats, PartitionRunError> {
+    if let Some(items) = plan {
+        match emit_uncolored_chunked_weak_superkmer_buckets::<K>(params, graph_count, paths, &items)
+        {
+            Ok(emission) => return Ok(emission),
+            Err(ChunkedPartitionError::Unsplittable(reason)) => eprintln!(
+                "cuttlefish: could not split the input at record boundaries ({reason}); reading each file whole instead"
+            ),
+            Err(ChunkedPartitionError::Failed(error)) => return Err(error),
+            // A worker stops only when another fails, so this is not expected.
+            Err(ChunkedPartitionError::Stopped) => {
+                return Err(PartitionError::WorkerDisconnected.into());
+            }
+        }
+    }
+    emit_uncolored_streamed_weak_superkmer_buckets::<K>(params, graph_count, paths, readers)
+}
+
+/// How many pieces per worker the chunked partitioner aims to cut its input
+/// into, so that every worker starts on a piece of its own.
+const CHUNKS_PER_WORKER: u64 = 4;
+/// Pieces are at least this long, so finding their record boundaries costs
+/// nothing to speak of, and at most the larger bound, so that a huge input
+/// still comes in pieces small enough to share out.
+const MIN_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CHUNK_BYTES: u64 = 256 * 1024 * 1024;
+
+/// What one worker of the chunked partitioner parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PartitionItem {
+    /// An input file, read whole by one worker.
+    Whole { file: usize, len: u64 },
+    /// A piece of an input file split at record boundaries.
+    Chunk { file: usize, chunk: RecordChunk },
+}
+
+impl PartitionItem {
+    fn file(&self) -> usize {
+        match *self {
+            Self::Whole { file, .. } | Self::Chunk { file, .. } => file,
+        }
+    }
+
+    fn len(&self) -> u64 {
+        match *self {
+            Self::Whole { len, .. } => len,
+            Self::Chunk { chunk, .. } => chunk.end - chunk.start,
+        }
+    }
+}
+
+/// The chunked partitioner's plan for these inputs, or `None` when it should
+/// not run. `CF3_RS_UNCHUNKED_PARTITION` turns it off, and
+/// `CF3_RS_PARTITION_CHUNK_BYTES` sets the piece size, both for measurement.
+fn chunked_partition_plan(params: &BuildParams, paths: &[PathBuf]) -> Option<Vec<PartitionItem>> {
+    if std::env::var_os("CF3_RS_UNCHUNKED_PARTITION").is_some() {
+        return None;
+    }
+    let chunk_bytes = std::env::var("CF3_RS_PARTITION_CHUNK_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok());
+    plan_chunked_partition(paths, params.partition_workers(usize::MAX), chunk_bytes)
+}
+
+/// Splits uncompressed FASTA and FASTQ files into pieces at record
+/// boundaries, so that one large file keeps every worker busy, and lists the
+/// other inputs whole, largest first.
+///
+/// Returns `None` when an input needs the streamed reader: a pipe, or
+/// compressed input large enough to be decoded in parallel.
+fn plan_chunked_partition(
+    paths: &[PathBuf],
+    workers: usize,
+    chunk_bytes: Option<u64>,
+) -> Option<Vec<PartitionItem>> {
+    let layouts = paths
+        .iter()
+        .map(|path| crate::input::input_layout(path))
+        .collect::<Vec<_>>();
+    if layouts.contains(&InputLayout::Streamed) {
+        return None;
+    }
+    let record_bytes: u64 = layouts
+        .iter()
+        .map(|layout| match *layout {
+            InputLayout::Records {
+                first_record, len, ..
+            } => len.saturating_sub(first_record),
+            _ => 0,
+        })
+        .sum();
+    let chunk_bytes = chunk_bytes.unwrap_or_else(|| {
+        (record_bytes / (workers as u64 * CHUNKS_PER_WORKER).max(1))
+            .clamp(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
+    });
+    let mut items = Vec::new();
+    for (file, layout) in layouts.into_iter().enumerate() {
+        match layout {
+            InputLayout::Records {
+                format,
+                first_record,
+                len,
+            } => match crate::input::split_records(format, first_record, len, chunk_bytes) {
+                Some(chunks) => {
+                    items.extend(
+                        chunks
+                            .into_iter()
+                            .map(|chunk| PartitionItem::Chunk { file, chunk }),
+                    );
+                }
+                None => items.push(PartitionItem::Whole { file, len }),
+            },
+            InputLayout::Whole { len } => items.push(PartitionItem::Whole { file, len }),
+            InputLayout::Streamed => return None,
+        }
+    }
+    items.sort_by_key(|item| std::cmp::Reverse(item.len()));
+    Some(items)
+}
+
+/// Why the chunked partitioner stopped.
+#[derive(Debug)]
+enum ChunkedPartitionError {
+    /// A piece of an input failed to parse, so the input is read whole
+    /// instead, which reproduces the serial parser's result or its error.
+    Unsplittable(String),
+    /// Another worker failed first.
+    Stopped,
+    /// A failure that reading the input whole would not mend.
+    Failed(PartitionRunError),
+}
+
+impl ChunkedPartitionError {
+    /// Which of two failures to report: the cause rather than its echoes.
+    fn rank(&self) -> u8 {
+        match self {
+            Self::Stopped => 0,
+            Self::Unsplittable(_) => 1,
+            Self::Failed(_) => 2,
+        }
+    }
+}
+
+impl From<PartitionRunError> for ChunkedPartitionError {
+    fn from(value: PartitionRunError) -> Self {
+        Self::Failed(value)
+    }
+}
+
+impl From<crate::buckets::BucketError> for ChunkedPartitionError {
+    fn from(value: crate::buckets::BucketError) -> Self {
+        Self::Failed(value.into())
+    }
+}
+
+/// What one worker of the chunked partitioner did.
+struct ChunkedWorkerOutput {
+    stats: PartitionStats,
+    buckets: SharedBucketEmitter,
+    records: u64,
+    whole_files: usize,
+    parse_elapsed: Duration,
+    scan_elapsed: Duration,
+    handed_over: u64,
+    scanned_in_place: u64,
+}
+
+/// One worker of the chunked partitioner: the batch it fills from what it
+/// parses, and the buckets it packs into.
+struct ChunkedWorker<'a, const K: usize> {
+    params: &'a BuildParams,
+    graph_count: usize,
+    pool: &'a BatchPool,
+    buckets: SharedBucketEmitter,
+    stats: PartitionStats,
+    batch: PartitionFragmentBatch,
+    scan_elapsed: Duration,
+    handed_over: u64,
+    scanned_in_place: u64,
+}
+
+impl<const K: usize> ChunkedWorker<'_, K> {
+    /// Takes items until they run out, scanning first whatever the other
+    /// workers have handed over, and then helps with what is still handed
+    /// over until every item is done.
+    fn run(
+        mut self,
+        paths: &[PathBuf],
+        items: &[PartitionItem],
+        next_item: &AtomicUsize,
+        progress: &Arc<ReadProgress>,
+    ) -> Result<ChunkedWorkerOutput, ChunkedPartitionError> {
+        let mut records = 0u64;
+        let mut whole_files = 0usize;
+        let mut parse_elapsed = Duration::ZERO;
+        loop {
+            if let Some(batch) = self.pool.try_take_ready() {
+                self.scan_handed_over(batch)?;
+                continue;
+            }
+            if self.pool.is_failed() {
+                return Err(ChunkedPartitionError::Stopped);
+            }
+            let Some(&item) = items.get(next_item.fetch_add(1, Ordering::Relaxed)) else {
+                // Every item is taken: scan what the others hand over until
+                // the last of them is done.
+                match self.pool.take_ready() {
+                    Some(batch) => self.scan_handed_over(batch)?,
+                    None if self.pool.is_failed() => return Err(ChunkedPartitionError::Stopped),
+                    None => break,
+                }
+                continue;
+            };
+            let path = &paths[item.file()];
+            let source_id =
+                u32::try_from(item.file() + 1).map_err(|_| PartitionRunError::TooManySources)?;
+            let started = Instant::now();
+            let scanned_before = self.scan_elapsed;
+            let parsed = match item {
+                PartitionItem::Whole { .. } => {
+                    crate::input::parse_fragments_borrowed_with_registry(
+                        path,
+                        source_id,
+                        K + 1,
+                        1,
+                        None,
+                        None,
+                        Some(progress),
+                        |fragment| self.push(fragment),
+                    )
+                }
+                PartitionItem::Chunk { chunk, .. } => crate::input::parse_record_chunk(
+                    path,
+                    chunk,
+                    source_id,
+                    K + 1,
+                    Some(progress),
+                    |fragment| self.push(fragment),
+                ),
+            };
+            // What the item produced goes on before a failure is judged, as
+            // in the streamed partitioner, so a skipped input keeps it.
+            let handed = self.hand_over();
+            self.pool.reader_done();
+            parse_elapsed += started
+                .elapsed()
+                .saturating_sub(self.scan_elapsed - scanned_before);
+            match parsed {
+                Ok(parsed) => {
+                    records += parsed;
+                    if matches!(item, PartitionItem::Whole { .. }) {
+                        whole_files += 1;
+                    }
+                }
+                Err(error) => self.parse_failure(item, path, error)?,
+            }
+            handed.map_err(|error| self.emission_failure(error))?;
+        }
+        Ok(ChunkedWorkerOutput {
+            stats: self.stats,
+            buckets: self.buckets,
+            records,
+            whole_files,
+            parse_elapsed,
+            scan_elapsed: self.scan_elapsed,
+            handed_over: self.handed_over,
+            scanned_in_place: self.scanned_in_place,
+        })
+    }
+
+    /// Adds a fragment to the batch, which goes on once it is full.
+    fn push(&mut self, fragment: BorrowedSequenceFragment<'_>) -> Result<(), InputError> {
+        self.batch.push(fragment);
+        if self.batch.is_full() {
+            self.hand_over()?;
+        }
+        Ok(())
+    }
+
+    /// Hands the batch to whichever worker is free when a spare buffer allows,
+    /// and otherwise scans it here: when every buffer is taken, every worker
+    /// is busy.
+    fn hand_over(&mut self) -> Result<(), InputError> {
+        if self.pool.is_failed() {
+            return Err(InputError::Partition(PartitionError::WorkerDisconnected));
+        }
+        if self.batch.fragments.is_empty() {
+            return Ok(());
+        }
+        match self.pool.try_take_free() {
+            Some(spare) => {
+                self.pool.publish(std::mem::replace(&mut self.batch, spare));
+                self.handed_over += 1;
+            }
+            None => {
+                let started = Instant::now();
+                let scanned = scan_fragment_batch::<K>(
+                    self.params,
+                    self.graph_count,
+                    &self.batch,
+                    &mut self.buckets,
+                    &mut self.stats,
+                );
+                self.scan_elapsed += started.elapsed();
+                self.scanned_in_place += 1;
+                self.batch.clear_and_shrink();
+                scanned?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Scans a batch another worker handed over, and gives the buffer back.
+    fn scan_handed_over(
+        &mut self,
+        batch: PartitionFragmentBatch,
+    ) -> Result<(), ChunkedPartitionError> {
+        let started = Instant::now();
+        let scanned = scan_fragment_batch::<K>(
+            self.params,
+            self.graph_count,
+            &batch,
+            &mut self.buckets,
+            &mut self.stats,
+        );
+        self.scan_elapsed += started.elapsed();
+        let mut batch = batch;
+        batch.clear_and_shrink();
+        self.pool.release(batch);
+        scanned.map_err(|error| self.emission_failure(error))
+    }
+
+    /// Judges an error from scanning or handing over.
+    fn emission_failure(&self, error: InputError) -> ChunkedPartitionError {
+        match error {
+            InputError::Partition(PartitionError::WorkerDisconnected) if self.pool.is_failed() => {
+                ChunkedPartitionError::Stopped
+            }
+            error => ChunkedPartitionError::Failed(error.into()),
+        }
+    }
+
+    /// Judges an error from parsing an item: an input that cannot be read is
+    /// skipped or reported as the streamed partitioner would, and a piece
+    /// that cannot be parsed sends the whole run back to that partitioner.
+    fn parse_failure(
+        &self,
+        item: PartitionItem,
+        path: &Path,
+        error: InputError,
+    ) -> Result<(), ChunkedPartitionError> {
+        match error {
+            InputError::Partition(_) | InputError::Bucket(_) => Err(self.emission_failure(error)),
+            error => match item {
+                PartitionItem::Whole { .. } => {
+                    handle_source_failure(self.params, path, error).map_err(Into::into)
+                }
+                PartitionItem::Chunk { chunk, .. } => {
+                    Err(ChunkedPartitionError::Unsplittable(format!(
+                        "{}, in the piece from byte {}: {error}",
+                        path.display(),
+                        chunk.start
+                    )))
+                }
+            },
+        }
+    }
+}
+
+/// Runs the minimizer scan and bucket packing over one batch of fragments.
+fn scan_fragment_batch<const K: usize>(
+    params: &BuildParams,
+    graph_count: usize,
+    batch: &PartitionFragmentBatch,
+    buckets: &mut SharedBucketEmitter,
+    stats: &mut PartitionStats,
+) -> Result<(), InputError> {
+    for fragment in &batch.fragments {
+        let seq = &batch.bases[fragment.offset..fragment.offset + fragment.len];
+        emit_fragment_seq_weak_superkmer_buckets::<K, InputError>(
+            params,
+            graph_count,
+            fragment.source_id,
+            seq,
+            buckets,
+            stats,
+        )?;
+    }
+    Ok(())
+}
+
+/// Partitions plain input with every worker both parsing and scanning.
+///
+/// The work is the pieces and whole files of `items`. Each worker parses an
+/// item into batches of fragments and scans them itself while every other
+/// worker is busy, so with many pieces this is the direct partitioner. When
+/// some workers run out of items, the others hand them full batches through
+/// the pool instead, so the last items are still scanned by every worker, as
+/// in the streamed partitioner. A record free of ambiguity codes is a single
+/// fragment, which one worker scans in either partitioner, so the longest
+/// record bounds the phase from below. No thread is set aside for
+/// decompression, which plain input does not need.
+fn emit_uncolored_chunked_weak_superkmer_buckets<const K: usize>(
+    params: &BuildParams,
+    graph_count: usize,
+    paths: &[PathBuf],
+    items: &[PartitionItem],
+) -> Result<PartitionEmissionStats, ChunkedPartitionError> {
+    let sink = SharedBucketSink::create(params, graph_count)?;
+    let workers = params.partition_workers(usize::MAX);
+    // Each worker fills a batch of its own; the spare ones let it hand a full
+    // batch to a worker with nothing to parse.
+    let spares = workers.min(STREAM_POOL_BYTES / STREAM_BATCH_BASES);
+    let mut split_files = items
+        .iter()
+        .filter(|item| matches!(item, PartitionItem::Chunk { .. }))
+        .map(PartitionItem::file)
+        .collect::<Vec<_>>();
+    let chunks = split_files.len();
+    split_files.sort_unstable();
+    split_files.dedup();
+    eprintln!(
+        "cuttlefish: uncolored partition splitting {} plain file(s) into {chunks} piece(s) and reading {} whole, across {workers} worker(s), {spares} spare batch buffer(s)",
+        split_files.len(),
+        items.len() - chunks,
+    );
+    let pool = BatchPool::new(spares, items.len());
+    let next_item = AtomicUsize::new(0);
+    let sizes = input_sizes(paths);
+
+    let started = Instant::now();
+    let (progress, reporter) = report_progress(&sizes);
+    let outcome = std::thread::scope(|scope| {
+        let handles = (0..workers)
+            .map(|_| {
+                let worker = ChunkedWorker::<K> {
+                    params,
+                    graph_count,
+                    pool: &pool,
+                    buckets: sink.deferred_uncolored_emitter(),
+                    stats: PartitionStats::new(graph_count),
+                    batch: PartitionFragmentBatch::with_capacity(
+                        STREAM_BATCH_FRAGMENTS,
+                        STREAM_BATCH_BASES,
+                    ),
+                    scan_elapsed: Duration::ZERO,
+                    handed_over: 0,
+                    scanned_in_place: 0,
+                };
+                let (pool, next_item, progress) = (&pool, &next_item, &progress);
+                scope.spawn(move || {
+                    let result = worker.run(paths, items, next_item, progress);
+                    if result.is_err() {
+                        pool.fail();
+                    }
+                    result
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut outputs = Vec::with_capacity(workers);
+        let mut failure: Option<ChunkedPartitionError> = None;
+        for handle in handles {
+            let error = match handle.join() {
+                Ok(Ok(output)) => {
+                    outputs.push(output);
+                    continue;
+                }
+                Ok(Err(error)) => error,
+                Err(_) => ChunkedPartitionError::Failed(PartitionRunError::WorkerPanic),
+            };
+            if failure
+                .as_ref()
+                .is_none_or(|worst| error.rank() > worst.rank())
+            {
+                failure = Some(error);
+            }
+        }
+        match failure {
+            None => Ok(outputs),
+            Some(failure) => Err(failure),
+        }
+    });
+    drop(reporter);
+    let outputs = outcome?;
+
+    let mut stats = PartitionStats::new(graph_count);
+    stats.input_files = split_files.len();
+    let mut worker_elapsed = Duration::ZERO;
+    let (mut parse_seconds, mut handed_over, mut scanned_in_place) = (0.0, 0, 0);
+    let mut emitters = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        stats.records += output.records;
+        stats.input_files += output.whole_files;
+        stats.merge_from(&output.stats);
+        worker_elapsed += output.scan_elapsed;
+        parse_seconds += output.parse_elapsed.as_secs_f64();
+        handed_over += output.handed_over;
+        scanned_in_place += output.scanned_in_place;
+        emitters.push(output.buckets);
+    }
+    let parse_elapsed = started.elapsed();
+    eprintln!(
+        "cuttlefish: chunked partition detail: parse {parse_seconds:.3}s (worker-seconds), {handed_over} batch(es) handed to another worker, {scanned_in_place} scanned where filled"
+    );
+    sink.flush_uncolored_emitters(emitters)?;
+
+    let (bucket_flushes, bucket_flush_elapsed) = sink.flush_stats();
+    let bucket_finish_started = Instant::now();
+    let bucket_stats = sink.finish()?;
+    let bucket_finish_elapsed = bucket_finish_started.elapsed();
+    populate_emitted_graph_histogram(&mut stats, &bucket_stats)?;
+    Ok(PartitionEmissionStats {
+        partition: stats,
+        buckets: bucket_stats,
+        parse_elapsed,
+        worker_elapsed,
+        bucket_flush_elapsed,
+        bucket_flushes,
+        bucket_finish_elapsed,
+    })
 }
 
 /// Parks sharding workers above the thread broker's consumer target.
@@ -1132,6 +1664,17 @@ impl PartitionFragmentBatch {
         self.fragments.clear();
         self.bases.clear();
     }
+
+    /// Empties the batch, and frees a bases buffer that a long fragment grew
+    /// far past the batch size: a record free of ambiguity codes is one
+    /// fragment, so a chromosome would otherwise leave every buffer it passed
+    /// through holding its length.
+    fn clear_and_shrink(&mut self) {
+        self.clear();
+        if self.bases.capacity() > 4 * STREAM_BATCH_BASES {
+            self.bases = Vec::with_capacity(STREAM_BATCH_BASES);
+        }
+    }
 }
 
 /// A bounded pool of recyclable fragment batches shared by readers and workers.
@@ -1190,6 +1733,29 @@ impl BatchPool {
             }
             inner = self.free_available.wait(inner).ok()?;
         }
+    }
+
+    /// Claims an empty buffer if one is free, without waiting.
+    fn try_take_free(&self) -> Option<PartitionFragmentBatch> {
+        let mut inner = self.inner.lock().ok()?;
+        if inner.failed {
+            return None;
+        }
+        inner.free.pop()
+    }
+
+    /// Claims a filled buffer if one is waiting, without waiting.
+    fn try_take_ready(&self) -> Option<PartitionFragmentBatch> {
+        let mut inner = self.inner.lock().ok()?;
+        if inner.failed {
+            return None;
+        }
+        inner.ready.pop_front()
+    }
+
+    /// Whether a worker or reader has failed.
+    fn is_failed(&self) -> bool {
+        self.inner.lock().map_or(true, |inner| inner.failed)
     }
 
     fn publish(&self, batch: PartitionFragmentBatch) {
@@ -2126,6 +2692,303 @@ mod tests {
         );
         assert_eq!(streamed.buckets.bucket_files, direct.buckets.bucket_files);
         assert_eq!(streamed.buckets.bytes_written, direct.buckets.bytes_written);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A scratch directory of its own for one test.
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cf3rs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Parameters for partitioning `inputs` with `threads` threads into a
+    /// fresh work directory, and the inputs as the partitioner lists them.
+    fn partition_inputs(
+        work_dir: &Path,
+        inputs: &[PathBuf],
+        threads: usize,
+    ) -> (BuildParams, Vec<PathBuf>) {
+        let _ = std::fs::remove_dir_all(work_dir);
+        std::fs::create_dir_all(work_dir).unwrap();
+        let mut params = BuildParams::new(crate::GraphInput::References, "unused".to_string());
+        params.seqs.extend(
+            inputs
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned()),
+        );
+        params.k = 7;
+        params.minimizer_len = 3;
+        params.threads = threads;
+        params.work_dir = work_dir.to_string_lossy().into_owned();
+        let paths = expand_input_paths(&params).unwrap();
+        (params, paths)
+    }
+
+    /// The distinct records of every bucket a run wrote.
+    type DistinctRecords = Vec<(usize, Option<u32>, usize, bool, bool, Vec<u8>)>;
+
+    fn distinct_bucket_records(emission: &PartitionEmissionStats) -> DistinctRecords {
+        let (store, entries) =
+            crate::buckets::BucketStore::open_dir(&emission.buckets.bucket_dir).unwrap();
+        let mut records = Vec::new();
+        for entry in &entries {
+            let mut reader = store.reader(entry).unwrap();
+            while let Some(record) = reader.next_record().unwrap() {
+                records.push((
+                    entry.graph_id,
+                    record.source_id,
+                    record.len,
+                    record.left_discontinuous,
+                    record.right_discontinuous,
+                    record.label,
+                ));
+            }
+        }
+        records.sort();
+        records.dedup();
+        records
+    }
+
+    /// Asserts that two runs partitioned the same input into the same
+    /// buckets. A bucket drops a record that repeats one it holds, and which
+    /// repeats it catches depends on the order its records arrive in, so the
+    /// runs must agree on each bucket's distinct records, not on its count;
+    /// the graph is built from those alone.
+    fn assert_same_partition(
+        label: &str,
+        left: &PartitionEmissionStats,
+        right: &PartitionEmissionStats,
+    ) {
+        let (a, b) = (&left.partition, &right.partition);
+        assert_eq!(a.input_files, b.input_files, "{label}: input files");
+        assert_eq!(a.records, b.records, "{label}: records");
+        assert_eq!(a.fragments, b.fragments, "{label}: fragments");
+        assert_eq!(
+            a.fragment_bases, b.fragment_bases,
+            "{label}: fragment bases"
+        );
+        assert_eq!(
+            a.weak_superkmers, b.weak_superkmers,
+            "{label}: weak super-k-mers"
+        );
+        assert_eq!(
+            a.weak_superkmer_bases, b.weak_superkmer_bases,
+            "{label}: weak super-k-mer bases"
+        );
+        for emission in [left, right] {
+            assert_eq!(
+                emission.partition.graph_histogram.iter().sum::<u64>()
+                    + emission.buckets.dropped_records,
+                emission.partition.weak_superkmers,
+                "{label}: every weak super-k-mer is written or dropped as a repeat"
+            );
+        }
+        assert_eq!(
+            left.buckets.bucket_files, right.buckets.bucket_files,
+            "{label}: bucket files"
+        );
+        assert_eq!(
+            distinct_bucket_records(left),
+            distinct_bucket_records(right),
+            "{label}: bucket records"
+        );
+    }
+
+    #[test]
+    fn chunked_partition_matches_streamed_partition() {
+        use crate::input::test_inputs::{four_line_fastq, long_record_fasta};
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let base = scratch_dir("chunked");
+        let write = |name: &str, bytes: &[u8]| {
+            let path = base.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        // Long records among short ones, so that many pieces hold no record
+        // start and a long record's fragments come from a single worker.
+        let fasta = write(
+            "long.fa",
+            &(1..=4).flat_map(long_record_fasta).collect::<Vec<_>>(),
+        );
+        let fastq = write("reads.fq", &four_line_fastq(7, 3000));
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&long_record_fasta(9)).unwrap();
+        let gzip = write("small.fa.gz", &gzip.finish().unwrap());
+
+        for (name, inputs) in [
+            ("fasta", vec![fasta.clone()]),
+            ("fastq", vec![fastq.clone()]),
+            ("mixed", vec![fasta.clone(), gzip.clone(), fastq.clone()]),
+        ] {
+            let (params, paths) =
+                partition_inputs(&base.join(format!("{name}-streamed")), &inputs, 8);
+            assert!(streamed_reader_count(&params, paths.len()).is_some());
+            let streamed = emit_uncolored_streamed_weak_superkmer_buckets::<7>(
+                &params,
+                128,
+                &paths,
+                paths.len(),
+            )
+            .unwrap();
+            // Pieces of 64 bytes and of 4 KiB, and the default size, which
+            // leaves inputs this small whole.
+            for chunk_bytes in [Some(64), Some(4096), None] {
+                let label = format!("{name} in pieces of {chunk_bytes:?} bytes");
+                let (params, paths) = partition_inputs(
+                    &base.join(format!("{name}-chunked-{}", chunk_bytes.unwrap_or(0))),
+                    &inputs,
+                    8,
+                );
+                let items = plan_chunked_partition(
+                    &paths,
+                    params.partition_workers(usize::MAX),
+                    chunk_bytes,
+                )
+                .unwrap();
+                assert_eq!(
+                    items
+                        .iter()
+                        .any(|item| matches!(item, PartitionItem::Chunk { .. })),
+                    chunk_bytes.is_some(),
+                    "{label}"
+                );
+                let chunked = emit_uncolored_chunked_weak_superkmer_buckets::<7>(
+                    &params, 128, &paths, &items,
+                )
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_same_partition(&label, &chunked, &streamed);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batches_give_back_what_a_long_fragment_grew() {
+        fn fragment(seq: &[u8]) -> BorrowedSequenceFragment<'_> {
+            BorrowedSequenceFragment {
+                source_id: 1,
+                record_id: 1,
+                offset: 0,
+                seq,
+            }
+        }
+        let mut batch =
+            PartitionFragmentBatch::with_capacity(STREAM_BATCH_FRAGMENTS, STREAM_BATCH_BASES);
+        // A chromosome-sized fragment grows the buffer, which is freed.
+        batch.push(fragment(&vec![b'A'; 5 * STREAM_BATCH_BASES]));
+        batch.clear_and_shrink();
+        assert!(batch.fragments.is_empty() && batch.bases.is_empty());
+        assert!(batch.bases.capacity() <= 4 * STREAM_BATCH_BASES);
+        // A batch that went a little past its size keeps its buffer.
+        batch.push(fragment(&vec![b'C'; STREAM_BATCH_BASES - 1]));
+        batch.push(fragment(&vec![b'G'; STREAM_BATCH_BASES]));
+        let capacity = batch.bases.capacity();
+        batch.clear_and_shrink();
+        assert!(batch.bases.is_empty());
+        assert_eq!(batch.bases.capacity(), capacity);
+    }
+
+    #[test]
+    fn fastq_that_cannot_be_split_is_partitioned_whole() {
+        use crate::input::test_inputs::multi_line_fastq;
+
+        // Wrapped FASTQ, whose quality lines can pass for record starts: a
+        // piece cut at one fails to parse, and the input is then read whole.
+        let base = scratch_dir("unsplittable");
+        let fastq = base.join("wrapped.fq");
+        std::fs::write(&fastq, multi_line_fastq(3, 400)).unwrap();
+        let inputs = [fastq];
+        let (params, paths) = partition_inputs(&base.join("streamed"), &inputs, 8);
+        let streamed =
+            emit_uncolored_streamed_weak_superkmer_buckets::<7>(&params, 128, &paths, 1).unwrap();
+
+        let mut unsplittable = 0;
+        for chunk_bytes in [16, 24, 40, 64, 100, 160] {
+            let label = format!("pieces of {chunk_bytes} bytes");
+            let (params, paths) =
+                partition_inputs(&base.join(format!("chunked-{chunk_bytes}")), &inputs, 8);
+            let workers = params.partition_workers(usize::MAX);
+            let items = plan_chunked_partition(&paths, workers, Some(chunk_bytes)).unwrap();
+            match emit_uncolored_chunked_weak_superkmer_buckets::<7>(&params, 128, &paths, &items) {
+                Ok(chunked) => assert_same_partition(&label, &chunked, &streamed),
+                Err(ChunkedPartitionError::Unsplittable(_)) => unsplittable += 1,
+                Err(error) => panic!("{label}: {error:?}"),
+            }
+            // Either way, the partitioner as a whole gives the same buckets,
+            // in the directory the failed run had started to fill.
+            let either = emit_uncolored_chunked_or_streamed_weak_superkmer_buckets::<7>(
+                &params,
+                128,
+                &paths,
+                1,
+                Some(items),
+            )
+            .unwrap();
+            assert_same_partition(&label, &either, &streamed);
+        }
+        assert!(unsplittable > 0, "no piece boundary fell on a quality line");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn plain_files_are_planned_in_pieces_and_the_rest_whole() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let base = scratch_dir("plan");
+        let fasta = base.join("plan.fa");
+        let text = b">a\nACGTACGTACGT\n>b\nACGT\n>c\nACGTACGTACGTACGTACGT\n>d\nAC\n";
+        std::fs::write(&fasta, text).unwrap();
+        let gzip = base.join("plan.fa.gz");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(text).unwrap();
+        std::fs::write(&gzip, encoder.finish().unwrap()).unwrap();
+        let gzip_len = std::fs::metadata(&gzip).unwrap().len();
+        let headerless = base.join("plan.txt");
+        std::fs::write(&headerless, b"ACGT\n").unwrap();
+        let paths = vec![fasta, gzip, headerless];
+
+        // The FASTA comes in pieces that cover it, and the rest whole, the
+        // largest of everything first.
+        let items = plan_chunked_partition(&paths, 4, Some(8)).unwrap();
+        let mut pieces = items
+            .iter()
+            .filter_map(|item| match *item {
+                PartitionItem::Chunk { file: 0, chunk } => Some(chunk),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        pieces.sort_by_key(|chunk| chunk.start);
+        assert!(pieces.len() > 1);
+        assert_eq!(pieces[0].start, 0);
+        assert_eq!(pieces[pieces.len() - 1].end, text.len() as u64);
+        assert!(pieces.windows(2).all(|pair| pair[0].end == pair[1].start));
+        assert_eq!(items.len(), pieces.len() + 2);
+        assert!(items.contains(&PartitionItem::Whole {
+            file: 1,
+            len: gzip_len
+        }));
+        assert!(items.contains(&PartitionItem::Whole { file: 2, len: 5 }));
+        assert!(items.windows(2).all(|pair| pair[0].len() >= pair[1].len()));
+
+        // Default pieces are megabytes long, so small files are read whole.
+        let items = plan_chunked_partition(&paths, 4, None).unwrap();
+        assert!(
+            items
+                .iter()
+                .all(|item| matches!(item, PartitionItem::Whole { .. }))
+        );
+
+        // A pipe, like this directory, needs the streamed reader.
+        let streamed = vec![paths[0].clone(), base.clone()];
+        assert_eq!(plan_chunked_partition(&streamed, 4, Some(8)), None);
 
         let _ = std::fs::remove_dir_all(&base);
     }

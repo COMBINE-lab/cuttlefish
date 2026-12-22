@@ -8,7 +8,7 @@ use crate::dna::is_dna_ascii;
 use crate::params::BuildParams;
 use flate2::read::MultiGzDecoder;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1173,6 +1173,486 @@ where
     Ok(record_id)
 }
 
+/// The record formats whose files can be split at record boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordFormat {
+    Fasta,
+    Fastq,
+}
+
+/// How the uncolored partitioner can read one input file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputLayout {
+    /// Uncompressed FASTA or FASTQ whose first record starts at
+    /// `first_record`. It can be split at record boundaries and parsed in
+    /// pieces.
+    Records {
+        format: RecordFormat,
+        first_record: u64,
+        len: u64,
+    },
+    /// A regular file read whole on one thread: a headerless sequence, which
+    /// is one record, compressed input too small to be decoded in parallel,
+    /// or a file that will fail to parse and is left to say why.
+    Whole { len: u64 },
+    /// A pipe or other file that is not a regular one, or compressed input
+    /// large enough to need the streamed reader's decode threads.
+    Streamed,
+}
+
+/// Tells how the partitioner can read the file at `path`, from its type, its
+/// first bytes and its first line that is not blank.
+pub(crate) fn input_layout(path: &Path) -> InputLayout {
+    let Ok(meta) = fs::metadata(path) else {
+        // Opening it will fail too, with the message the user should see.
+        return InputLayout::Whole { len: 0 };
+    };
+    if !meta.is_file() {
+        return InputLayout::Streamed;
+    }
+    let len = meta.len();
+    let whole = InputLayout::Whole { len };
+    let Ok(mut file) = fs::File::open(path) else {
+        return whole;
+    };
+    let mut magic = [0u8; MAGIC_BYTES];
+    let Ok(magic_len) = fill_from(&mut file, &mut magic) else {
+        return whole;
+    };
+    match detect_compression(&magic[..magic_len]) {
+        InputCompression::None => {}
+        // Below this size gzip and zstd decode on the parsing thread anyway.
+        InputCompression::Gzip | InputCompression::Zstd
+            if len < PARALLEL_INFLATE_MIN_COMPRESSED_BYTES =>
+        {
+            return whole;
+        }
+        InputCompression::Gzip | InputCompression::Zstd => return InputLayout::Streamed,
+        InputCompression::Unsupported(_) => return whole,
+    }
+    if file.seek(SeekFrom::Start(0)).is_err() {
+        return whole;
+    }
+    match first_line_start(&mut BufReader::with_capacity(64 * 1024, file)) {
+        Ok(Some((first_record, b'>'))) => InputLayout::Records {
+            format: RecordFormat::Fasta,
+            first_record,
+            len,
+        },
+        Ok(Some((first_record, b'@'))) => InputLayout::Records {
+            format: RecordFormat::Fastq,
+            first_record,
+            len,
+        },
+        _ => whole,
+    }
+}
+
+/// Where the first line that is not blank starts, and its first byte: the
+/// line [`next_non_empty_line`] returns, found without holding it, since a
+/// headerless sequence can be one line of gigabytes.
+fn first_line_start<R: BufRead>(reader: &mut R) -> std::io::Result<Option<(u64, u8)>> {
+    let mut position = 0u64;
+    // The current line's offset and first byte, once it has a byte.
+    let mut line = None;
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if buf.is_empty() {
+            return Ok(None);
+        }
+        for (at, &byte) in (position..).zip(buf) {
+            let start = *line.get_or_insert((at, byte));
+            if byte == b'\n' {
+                line = None;
+            } else if !byte.is_ascii_whitespace() {
+                return Ok(Some(start));
+            }
+        }
+        let read = buf.len();
+        position += read as u64;
+        reader.consume(read);
+    }
+}
+
+/// One piece of an [`InputLayout::Records`] file: the records whose first
+/// line starts in `start..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecordChunk {
+    pub(crate) format: RecordFormat,
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    /// Where the file's first record starts, given to the chunk that holds
+    /// it. It is the first line that is not blank, as the serial parser finds
+    /// it, so it needs no record test.
+    pub(crate) first_record: Option<u64>,
+}
+
+/// Splits an [`InputLayout::Records`] file into pieces of at least
+/// `chunk_bytes`, or returns `None` when it is too small for two.
+///
+/// The first piece also takes any blank lines before the first record, so
+/// the pieces cover the whole file.
+pub(crate) fn split_records(
+    format: RecordFormat,
+    first_record: u64,
+    len: u64,
+    chunk_bytes: u64,
+) -> Option<Vec<RecordChunk>> {
+    let span = len.checked_sub(first_record)?;
+    let pieces = span / chunk_bytes.max(1);
+    if pieces < 2 {
+        return None;
+    }
+    let bound = |piece: u64| match piece {
+        0 => 0,
+        _ => first_record + (u128::from(span) * u128::from(piece) / u128::from(pieces)) as u64,
+    };
+    Some(
+        (0..pieces)
+            .map(|piece| RecordChunk {
+                format,
+                start: bound(piece),
+                end: bound(piece + 1),
+                first_record: (piece == 0).then_some(first_record),
+            })
+            .collect(),
+    )
+}
+
+/// Bytes read at a time while parsing a chunk, as for a whole file, or the
+/// chunk's length when that is shorter, but at least the smaller bound.
+const CHUNK_READ_BYTES: usize = 1024 * 1024;
+const MIN_CHUNK_READ_BYTES: usize = 64 * 1024;
+
+/// How far past its end a FASTQ chunk looks for the record that ends it. A
+/// record that long is no sequencing read; the file is then read whole.
+const FASTQ_BOUNDARY_SEARCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// One chunk's reads of an input file, added to a [`ReadProgress`].
+///
+/// A chunk reads a little beyond its range on either side: the byte before
+/// it, to tell whether a line starts there, and the rest of its last record.
+/// Only reads inside `start..end` count, and each byte once, so the chunks of
+/// a file add up to its length.
+struct ChunkCounter {
+    file: fs::File,
+    position: u64,
+    start: u64,
+    end: u64,
+    counted: u64,
+    progress: Option<std::sync::Arc<ReadProgress>>,
+}
+
+impl ChunkCounter {
+    /// Notes that the chunk has read up to offset `offset`.
+    fn reached(&mut self, offset: u64) {
+        let covered = offset.clamp(self.start, self.end) - self.start;
+        if covered > self.counted {
+            if let Some(progress) = &self.progress {
+                progress.add_bytes(covered - self.counted);
+            }
+            self.counted = covered;
+        }
+    }
+}
+
+impl Read for ChunkCounter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.file.read(buf)?;
+        self.position += read as u64;
+        self.reached(self.position);
+        Ok(read)
+    }
+}
+
+impl Seek for ChunkCounter {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.position = self.file.seek(to)?;
+        Ok(self.position)
+    }
+}
+
+/// Parses the records of one chunk of the file at `path`, exactly as the
+/// serial parser parses them within the whole file, and returns how many
+/// there were.
+///
+/// A FASTA record starts at each line that starts with `>`, so the chunks
+/// split the file's records exactly. A FASTQ quality line may start with `@`
+/// as well, so a FASTQ chunk starts at the first line that begins a
+/// four-line record (`@` header, sequence, `+` line, a quality line as long
+/// as the sequence, then another header or the end of the file). It is
+/// parsed up to the first such record past its end, and that parse ends
+/// cleanly only where a record does. Since the first chunk starts at the
+/// file's first record, a set of chunks that all parse cleanly parses exactly
+/// the file's records, and multi-line FASTQ that misleads the test fails to
+/// parse rather than parsing wrongly. The caller reads the file whole when
+/// any of its chunks fails.
+///
+/// Records' ids count from 1 within the chunk.
+pub(crate) fn parse_record_chunk<F>(
+    path: &Path,
+    chunk: RecordChunk,
+    source_id: u32,
+    min_len: usize,
+    progress: Option<&std::sync::Arc<ReadProgress>>,
+    mut on_fragment: F,
+) -> Result<u64, InputError>
+where
+    F: for<'a> FnMut(BorrowedSequenceFragment<'a>) -> Result<(), InputError>,
+{
+    let io_error = |source| InputError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(io_error)?;
+    let read_bytes = usize::try_from(chunk.end - chunk.start)
+        .unwrap_or(usize::MAX)
+        .clamp(MIN_CHUNK_READ_BYTES, CHUNK_READ_BYTES);
+    let mut reader = BufReader::with_capacity(
+        read_bytes,
+        ChunkCounter {
+            file,
+            position: 0,
+            start: chunk.start,
+            end: chunk.end,
+            counted: 0,
+            progress: progress.cloned(),
+        },
+    );
+    let first = match chunk.first_record {
+        Some(at) => {
+            reader.seek(SeekFrom::Start(at)).map_err(io_error)?;
+            Some(at)
+        }
+        None => {
+            let line = skip_to_line_start(&mut reader, chunk.start).map_err(io_error)?;
+            match find_record(&mut reader, chunk.format, line, chunk.end).map_err(io_error)? {
+                RecordSearch::Found(at) => Some(at),
+                RecordSearch::EndOfFile(_) | RecordSearch::Limit => None,
+            }
+        }
+    };
+    let mut records = 0;
+    if let Some(at) = first {
+        // Records are counted from the ids their fragments carry, as they
+        // are for a whole file.
+        let mut counted = 0u64;
+        let mut on_counted = |fragment: BorrowedSequenceFragment<'_>| {
+            if let Some(progress) = progress {
+                let read = fragment.record_id.saturating_sub(counted);
+                if read >= RECORDS_PER_REPORT {
+                    progress.add_records(read);
+                    counted = fragment.record_id;
+                }
+            }
+            on_fragment(fragment)
+        };
+        records = match chunk.format {
+            RecordFormat::Fasta => parse_fasta_until(
+                &mut reader,
+                at,
+                chunk.end,
+                source_id,
+                min_len,
+                &mut on_counted,
+            )?,
+            RecordFormat::Fastq => {
+                let stop = fastq_record_after(path, chunk.end)?;
+                let mut range = (&mut reader).take(stop - at);
+                let header = next_non_empty_line(&mut range, path)?;
+                parse_fastq_reader(header, range, source_id, min_len, &mut on_counted)?
+            }
+        };
+        if let Some(progress) = progress {
+            progress.add_records(records.saturating_sub(counted));
+        }
+    }
+    // A chunk reads all of its range, whether or not a record starts in it.
+    reader.get_mut().reached(chunk.end);
+    Ok(records)
+}
+
+/// What a search for a record start found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordSearch {
+    /// A record starts here, and the reader is there.
+    Found(u64),
+    /// No record starts before the end of the file, which is here.
+    EndOfFile(u64),
+    /// No record starts before the search limit.
+    Limit,
+}
+
+/// Moves `reader` to the first line that starts at or after `start`, and
+/// returns its offset: the end of the file when no line does.
+fn skip_to_line_start<R: BufRead + Seek>(reader: &mut R, start: u64) -> std::io::Result<u64> {
+    if start == 0 {
+        reader.seek(SeekFrom::Start(0))?;
+        return Ok(0);
+    }
+    // A line starts at `start` when the byte before it ends one.
+    reader.seek(SeekFrom::Start(start - 1))?;
+    Ok(start - 1 + reader.skip_until(b'\n')? as u64)
+}
+
+/// Finds the first record start in `line..limit` at the start of a line,
+/// where `line` is the line start `reader` is at, and leaves `reader` there.
+fn find_record<R: BufRead + Seek>(
+    reader: &mut R,
+    format: RecordFormat,
+    mut line: u64,
+    limit: u64,
+) -> std::io::Result<RecordSearch> {
+    match format {
+        RecordFormat::Fasta => loop {
+            if line >= limit {
+                return Ok(RecordSearch::Limit);
+            }
+            let first = match reader.fill_buf() {
+                Ok(buf) => buf.first().copied(),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            match first {
+                None => return Ok(RecordSearch::EndOfFile(line)),
+                Some(b'>') => return Ok(RecordSearch::Found(line)),
+                Some(_) => line += reader.skip_until(b'\n')? as u64,
+            }
+        },
+        RecordFormat::Fastq => find_fastq_record(reader, line, limit),
+    }
+}
+
+/// [`find_record`] for FASTQ, which tests each line that starts with `@`
+/// against the lines that follow it.
+fn find_fastq_record<R: BufRead + Seek>(
+    reader: &mut R,
+    mut line: u64,
+    limit: u64,
+) -> std::io::Result<RecordSearch> {
+    // The lines from `line` on that `reader` has read past, `ahead` bytes in
+    // all, and emptied buffers to reuse.
+    let mut window = std::collections::VecDeque::with_capacity(FASTQ_TEST_LINES);
+    let mut ahead = 0u64;
+    let mut spare: Vec<Vec<u8>> = Vec::new();
+    let mut end_of_file = false;
+    loop {
+        if line >= limit {
+            return Ok(RecordSearch::Limit);
+        }
+        while window.len() < FASTQ_TEST_LINES && !end_of_file {
+            let mut next = spare.pop().unwrap_or_default();
+            next.clear();
+            match reader.read_until(b'\n', &mut next)? {
+                0 => end_of_file = true,
+                read => {
+                    ahead += read as u64;
+                    window.push_back(next);
+                }
+            }
+        }
+        if window.is_empty() {
+            return Ok(RecordSearch::EndOfFile(line));
+        }
+        if is_fastq_record(window.make_contiguous(), end_of_file) {
+            reader.seek_relative(-(ahead as i64))?;
+            return Ok(RecordSearch::Found(line));
+        }
+        let passed: Vec<u8> = window.pop_front().unwrap_or_default();
+        line += passed.len() as u64;
+        ahead -= passed.len() as u64;
+        spare.push(passed);
+    }
+}
+
+/// Lines [`is_fastq_record`] looks at: a record and the line after it.
+const FASTQ_TEST_LINES: usize = 5;
+
+/// Whether `lines` begin with a whole four-line FASTQ record followed by
+/// another header, or by the end of the file when `end_of_file` is set and
+/// no line follows.
+///
+/// In four-line FASTQ only headers and quality lines can start with `@`, and
+/// two lines after a quality line comes a sequence, not a `+` line, so this
+/// finds every record start and nothing else. Multi-line FASTQ can mislead
+/// it, which the parse that follows detects.
+fn is_fastq_record(lines: &[Vec<u8>], end_of_file: bool) -> bool {
+    let [header, seq, plus, qual, rest @ ..] = lines else {
+        return false;
+    };
+    // The parser's own measures: a sequence line drops all its whitespace,
+    // and a quality line only its trailing whitespace.
+    let seq_len = seq.iter().filter(|b| !b.is_ascii_whitespace()).count();
+    header.first() == Some(&b'@')
+        && plus.first() == Some(&b'+')
+        && seq_len > 0
+        && qual.trim_ascii_end().len() == seq_len
+        && match rest.first() {
+            Some(next) => next.first() == Some(&b'@'),
+            None => end_of_file,
+        }
+}
+
+/// The first FASTQ record start at or after `end`, or the end of the file,
+/// found on a reader of its own so that the chunk's reads stay in order.
+fn fastq_record_after(path: &Path, end: u64) -> Result<u64, InputError> {
+    let io_error = |source| InputError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = fs::File::open(path).map_err(io_error)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let line = skip_to_line_start(&mut reader, end).map_err(io_error)?;
+    match find_fastq_record(&mut reader, line, end + FASTQ_BOUNDARY_SEARCH_BYTES)
+        .map_err(io_error)?
+    {
+        RecordSearch::Found(at) | RecordSearch::EndOfFile(at) => Ok(at),
+        RecordSearch::Limit => Err(io_error(std::io::Error::other(format!(
+            "no four-line FASTQ record starts within {FASTQ_BOUNDARY_SEARCH_BYTES} bytes of offset {end}"
+        )))),
+    }
+}
+
+/// Parses FASTA records from the header at `at`, where `reader` is, up to the
+/// first header at or after `end`, or to the end of the file.
+fn parse_fasta_until<R, F>(
+    reader: &mut R,
+    at: u64,
+    end: u64,
+    source_id: u32,
+    min_len: usize,
+    on_fragment: &mut F,
+) -> Result<u64, InputError>
+where
+    R: BufRead,
+    F: for<'a> FnMut(BorrowedSequenceFragment<'a>) -> Result<(), InputError>,
+{
+    let mut line = Vec::new();
+    let mut read_line = |line: &mut Vec<u8>| {
+        reader
+            .read_until(b'\n', line)
+            .map_err(|source| InputError::Read { source })
+    };
+    // The header itself; its record's lines follow it.
+    let mut position = at + read_line(&mut line)? as u64;
+    let mut records = FastaRecords::new(source_id, min_len);
+    loop {
+        line.clear();
+        let read = read_line(&mut line)?;
+        if read == 0 || (position >= end && line.first() == Some(&b'>')) {
+            break;
+        }
+        position += read as u64;
+        trim_ascii_line_in_place(&mut line);
+        records.line(&line, on_fragment)?;
+    }
+    records.finish(on_fragment)
+}
+
 #[cfg(test)]
 fn parse_fasta_bytes<F>(
     bytes: &[u8],
@@ -1352,7 +1832,114 @@ impl From<crate::buckets::BucketError> for InputError {
 }
 
 #[cfg(test)]
+/// Generated inputs for the parser and partitioner tests.
+pub(crate) mod test_inputs {
+    /// A small random-number source for generated inputs.
+    pub(crate) fn rng(seed: u64) -> impl FnMut(u64) -> u64 {
+        let mut state = seed | 1;
+        move |n| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        }
+    }
+
+    /// Four-line FASTQ whose quality lines often start with `@` or `+`, with
+    /// `N`s and lower case in the reads and the odd CRLF line end.
+    pub(crate) fn four_line_fastq(seed: u64, records: usize) -> Vec<u8> {
+        let mut next = rng(seed);
+        let mut text = Vec::new();
+        for _ in 0..next(3) {
+            text.extend_from_slice(b"\n");
+        }
+        for record in 0..records {
+            let eol: &[u8] = if next(8) == 0 { b"\r\n" } else { b"\n" };
+            let len = 1 + next(60) as usize;
+            text.extend_from_slice(format!("@read{record} lane:{}", next(9)).as_bytes());
+            text.extend_from_slice(eol);
+            for _ in 0..len {
+                text.push(b"ACGTACGTNa"[next(10) as usize]);
+            }
+            text.extend_from_slice(eol);
+            text.extend_from_slice(if next(2) == 0 { b"+" } else { b"+again" });
+            text.extend_from_slice(eol);
+            for at in 0..len {
+                text.push(match (at, next(4)) {
+                    (0, 0) => b'@',
+                    (0, 1) => b'+',
+                    _ => b'!' + next(60) as u8,
+                });
+            }
+            text.extend_from_slice(eol);
+        }
+        if next(2) == 0 {
+            // A last line with no end.
+            while text.last().is_some_and(u8::is_ascii_whitespace) {
+                text.pop();
+            }
+        }
+        text
+    }
+
+    /// FASTQ with reads and qualities wrapped over several lines, whose
+    /// quality lines often start with `@` or `+`: what the four-line record
+    /// test can mistake for record starts.
+    pub(crate) fn multi_line_fastq(seed: u64, records: usize) -> Vec<u8> {
+        let mut next = rng(seed);
+        let mut text = Vec::new();
+        for record in 0..records {
+            let len = 1 + next(40) as usize;
+            let width = 1 + next(12) as usize;
+            text.extend_from_slice(format!("@r{record}\n").as_bytes());
+            for (at, _) in (0..len).enumerate() {
+                text.push(b"ACGT"[next(4) as usize]);
+                if (at + 1) % width == 0 || at + 1 == len {
+                    text.push(b'\n');
+                }
+            }
+            text.extend_from_slice(b"+\n");
+            for at in 0..len {
+                text.push(match (at % width, next(3)) {
+                    (0, 0) => b'@',
+                    (0, 1) => b'+',
+                    _ => b'I',
+                });
+                if (at + 1) % width == 0 || at + 1 == len {
+                    text.push(b'\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// FASTA with a few long records among many short ones, so that some
+    /// chunks hold no record start at all.
+    pub(crate) fn long_record_fasta(seed: u64) -> Vec<u8> {
+        let mut next = rng(seed);
+        let mut text = Vec::new();
+        for record in 0..40 {
+            text.extend_from_slice(format!(">r{record}\n").as_bytes());
+            let len = if next(8) == 0 {
+                2000 + next(6000)
+            } else {
+                next(120)
+            };
+            for at in 0..len {
+                text.push(b"ACGTACGTNa"[next(10) as usize]);
+                if at % 60 == 59 {
+                    text.push(b'\n');
+                }
+            }
+            text.push(b'\n');
+        }
+        text
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::test_inputs::{four_line_fastq, long_record_fasta, multi_line_fastq};
     use super::*;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -1892,6 +2479,228 @@ mod tests {
             }
             let _ = fs::remove_file(path);
         }
+    }
+
+    /// Fragments as source, offset in their record and bases: without record
+    /// ids, which count from 1 in each chunk.
+    type Fragments = Vec<(u32, usize, Vec<u8>)>;
+
+    /// Every fragment of `chunks`, parsed one after another; their record
+    /// total; and what the progress counters made of them.
+    fn parse_chunks(
+        path: &Path,
+        chunks: &[RecordChunk],
+    ) -> Result<(u64, Fragments, u64, u64), InputError> {
+        let progress = std::sync::Arc::new(ReadProgress::default());
+        let mut out = Vec::new();
+        let mut records = 0;
+        for &chunk in chunks {
+            records += parse_record_chunk(path, chunk, 7, 2, Some(&progress), |f| {
+                out.push((f.source_id, f.offset, f.seq.to_vec()));
+                Ok(())
+            })?;
+        }
+        Ok((records, out, progress.bytes(), progress.records()))
+    }
+
+    /// The fragments of the whole file at `path`.
+    fn parse_serial(path: &Path) -> (u64, Fragments) {
+        let (records, fragments) = parse_path(path, 1).unwrap();
+        let fragments = fragments
+            .into_iter()
+            .map(|(source, _, offset, seq)| (source, offset, seq))
+            .collect();
+        (records, fragments)
+    }
+
+    /// Chunk sizes from one byte, where every byte boundary is a chunk
+    /// boundary, up to the whole file.
+    fn chunk_sizes(len: u64) -> Vec<u64> {
+        let mut sizes = vec![1, 2, 3, 5, 8, 13, 31, 64, 100, 257, 1000, 4096];
+        sizes.extend([len / 3, len / 2, len]);
+        sizes.retain(|&size| size > 0);
+        sizes
+    }
+
+    #[test]
+    fn chunks_parse_exactly_the_records_of_the_whole_file() {
+        let mut texts = Vec::new();
+        for seed in 0..40 {
+            let mut text = messy_fasta(seed);
+            // Two FASTA texts glued together, the first with its last line
+            // unended, give a record that runs on past a `>` mid-line.
+            text.extend_from_slice(&messy_fasta(seed + 1000));
+            texts.push(("fasta", text));
+        }
+        texts.push(("fasta", sample_fasta()));
+        texts.push(("fasta", long_record_fasta(1)));
+        texts.push(("fasta", b">only\nACGTACGTACGT".to_vec()));
+        for seed in 0..40 {
+            texts.push(("fastq", four_line_fastq(seed, 1 + seed as usize % 30)));
+        }
+        texts.push(("fastq", b"@only\nACGT\n+\nIIII".to_vec()));
+        for (case, (name, text)) in texts.iter().enumerate() {
+            let path = temp_input(&format!("chunks-{name}-{case}"), text);
+            let expected = parse_serial(&path);
+            let InputLayout::Records {
+                format,
+                first_record,
+                len,
+            } = input_layout(&path)
+            else {
+                panic!("case {case} is not {name}");
+            };
+            assert_eq!(len, text.len() as u64);
+            for chunk_bytes in chunk_sizes(len) {
+                let Some(chunks) = split_records(format, first_record, len, chunk_bytes) else {
+                    continue;
+                };
+                let (records, fragments, bytes, progress_records) = parse_chunks(&path, &chunks)
+                    .unwrap_or_else(|error| {
+                        panic!("case {case} ({name}), chunks of {chunk_bytes}: {error}")
+                    });
+                let at = format!("case {case} ({name}), chunks of {chunk_bytes}");
+                assert_eq!((records, &fragments), (expected.0, &expected.1), "{at}");
+                assert_eq!(bytes, len, "{at}: bytes counted");
+                assert_eq!(progress_records, records, "{at}: records counted");
+            }
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn multi_line_fastq_chunks_parse_exactly_or_fail() {
+        let (mut failed, mut parsed) = (0, 0);
+        for seed in 0..30 {
+            let text = multi_line_fastq(seed, 25);
+            let path = temp_input(&format!("chunks-multi-line-{seed}"), &text);
+            let expected = parse_serial(&path);
+            let InputLayout::Records {
+                format,
+                first_record,
+                len,
+            } = input_layout(&path)
+            else {
+                panic!("seed {seed} is not FASTQ");
+            };
+            for chunk_bytes in chunk_sizes(len) {
+                let Some(chunks) = split_records(format, first_record, len, chunk_bytes) else {
+                    continue;
+                };
+                match parse_chunks(&path, &chunks) {
+                    Ok((records, fragments, _, _)) => {
+                        parsed += 1;
+                        assert_eq!(
+                            (records, &fragments),
+                            (expected.0, &expected.1),
+                            "seed {seed}, chunks of {chunk_bytes}"
+                        );
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            let _ = fs::remove_file(path);
+        }
+        // Both outcomes occur, so the test is not passing vacuously.
+        assert!(failed > 0 && parsed > 0, "{failed} failed, {parsed} parsed");
+    }
+
+    #[test]
+    fn fastq_record_test_tells_quality_lines_from_headers() {
+        let lines = |text: &[u8]| {
+            text.split_inclusive(|&b| b == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect::<Vec<_>>()
+        };
+        let record = lines(b"@r1\nACGT\n+\n@III\n@r2\nTTTT\n+\n+III\n");
+        assert!(is_fastq_record(&record, false));
+        // A quality line that starts with `@` has a sequence two lines on.
+        assert!(!is_fastq_record(&record[3..], false));
+        assert!(is_fastq_record(&record[4..], true));
+        // The last record needs the end of the file after it.
+        assert!(!is_fastq_record(&record[4..], false));
+        // The quality must be as long as the read, and the read not empty.
+        assert!(!is_fastq_record(&lines(b"@r\nACGT\n+\nIII\n@s\n"), false));
+        assert!(!is_fastq_record(&lines(b"@r\n\n+\n\n@s\n"), false));
+        // Whitespace counts as the parser counts it.
+        assert!(is_fastq_record(
+            &lines(b"@r\nAC GT\r\n+\r\nIIII  \r\n@s\n"),
+            false
+        ));
+    }
+
+    #[test]
+    fn input_layout_tells_what_can_be_split() {
+        let fasta = temp_input("layout.fa", b"\n  \r\n>r1\nACGT\n");
+        assert_eq!(
+            input_layout(&fasta),
+            InputLayout::Records {
+                format: RecordFormat::Fasta,
+                first_record: 5,
+                len: 14
+            }
+        );
+        let fastq = temp_input("layout.fq", b"@r\nAC\n+\nII\n");
+        assert_eq!(
+            input_layout(&fastq),
+            InputLayout::Records {
+                format: RecordFormat::Fastq,
+                first_record: 0,
+                len: 11
+            }
+        );
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(b">r1\nACGT\n").unwrap();
+        let small_gzip = temp_input("layout-small.fa.gz", &gzip.finish().unwrap());
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::none());
+        gzip.write_all(&incompressible_fasta(5 << 20, 3)).unwrap();
+        let large_gzip = temp_input("layout-large.fa.gz", &gzip.finish().unwrap());
+        let headerless = temp_input("layout-headerless.fa", b"\nACGT\nGG\n");
+        let blank = temp_input("layout-blank.fa", b" \n\n");
+        let unknown = temp_input("layout-unknown.fa", b" >r1\nACGT\n");
+        for (path, layout) in [
+            (&small_gzip, InputLayout::Whole { len: 0 }),
+            (&large_gzip, InputLayout::Streamed),
+            (&headerless, InputLayout::Whole { len: 9 }),
+            (&blank, InputLayout::Whole { len: 3 }),
+            (&unknown, InputLayout::Whole { len: 10 }),
+        ] {
+            let expected = match layout {
+                InputLayout::Whole { len: 0 } => InputLayout::Whole {
+                    len: fs::metadata(path).unwrap().len(),
+                },
+                layout => layout,
+            };
+            assert_eq!(input_layout(path), expected, "{}", path.display());
+        }
+        // A directory, like a pipe, is no regular file; a missing file is
+        // left to fail when it is opened.
+        assert_eq!(input_layout(&std::env::temp_dir()), InputLayout::Streamed);
+        let missing = std::env::temp_dir().join("cf3rs-input-layout-missing.fa");
+        assert_eq!(input_layout(&missing), InputLayout::Whole { len: 0 });
+        for path in [
+            fasta, fastq, small_gzip, large_gzip, headerless, blank, unknown,
+        ] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn records_split_into_pieces_that_cover_the_file() {
+        assert_eq!(split_records(RecordFormat::Fasta, 3, 10, 4), None);
+        let chunks = split_records(RecordFormat::Fastq, 3, 103, 30).unwrap();
+        assert_eq!(chunks.len(), 3);
+        assert_eq!((chunks[0].start, chunks[0].first_record), (0, Some(3)));
+        assert!(chunks[1..].iter().all(|chunk| chunk.first_record.is_none()));
+        assert!(chunks.windows(2).all(|pair| pair[0].end == pair[1].start));
+        assert_eq!(chunks[2].end, 103);
+        // One-byte pieces, past the blank lines the first one takes.
+        let chunks = split_records(RecordFormat::Fasta, 2, 6, 1).unwrap();
+        let bounds = chunks
+            .iter()
+            .map(|chunk| (chunk.start, chunk.end))
+            .collect::<Vec<_>>();
+        assert_eq!(bounds, [(0, 3), (3, 4), (4, 5), (5, 6)]);
     }
 
     #[test]

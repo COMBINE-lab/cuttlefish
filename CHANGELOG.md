@@ -35,6 +35,20 @@
   inputs first. It used to read the sizes again at every comparison of its
   sort, which on a Linux host took 5.1 s for 150,000 files with their metadata
   cached, against 0.3 s now.
+- One large uncompressed FASTA or FASTQ file is partitioned by every thread
+  ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). When the input
+  is fewer files than partition workers, uncompressed files are cut into
+  pieces at record boundaries, and each worker parses pieces, scans them and
+  packs buckets, handing full batches to workers with nothing left to parse.
+  A single file used to be read by one thread, with up to half of the others
+  held for decompression it did not need. Partitioning the 15.0 GB pangenome
+  FASTA at 64 threads on an idle 128-core node took 4.5–4.6 s, against
+  12.1–15.3 s, and at 128 threads 2.9 s, against 15.7–15.9 s. The full build
+  at 64 threads took 88.5 s, against 100.0 s, and gave the same 185,222,150
+  unitigs. A FASTQ file is cut where a four-line record starts; if any piece
+  fails to parse, as wrapped FASTQ can, the input is read as before, with a
+  message that says so. Compressed input, pipes and colored builds are read as
+  before.
 - The "local sink worker time" line names each timer by what it measures
   ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). In colored and
   uncolored builds alike, the timer labelled "color resolve/write" measured

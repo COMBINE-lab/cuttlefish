@@ -3702,10 +3702,19 @@ paths.
   through a pipe, which cannot be measured or split. A set with one large
   compressed file streams every file in it.
 - **The streamed split** gives each file a reader, then halves the rest of the
-  budget between decode slots and scan workers. A set of files just below the
-  worker count gets almost no scan workers: 60 files at 64 threads get 60
-  readers, 2 decode slots and 2 workers. Only sets with a pipe or a large
-  compressed file reach it now.
+  budget between decode slots and scan workers; the readers do not scan. Only
+  sets with a pipe or a large compressed file reach it now, but for them it
+  costs most just below the worker count. At 64 threads and k = 63, on a
+  shared 192-thread host (four Xeon Platinum 8160), 60 gzipped FASTA files of
+  60 Mbp each (60 readers, 2 decode slots, 2 scan workers) partitioned in
+  25.0–26.6 s, against 2.2 s on the direct path and 2.3 s for 64 such files.
+  At 48 files the gap to the direct path was 3.3x, at 32 files 1.4x.
+  Deferred: planning large compressed files as whole items of the chunked
+  partitioner once a set has about half as many files as workers. Whole items
+  decode serially, as on the direct path, and hand full batches to idle
+  workers, so every worker would scan; smaller sets would keep the streamed
+  path for its parallel gzip decoding. The threshold, for gzip and zstd, is
+  not measured.
 - **The direct path** still reads each file whole, so one large file among at
   least as many files as workers is parsed by one worker.
 - **A long record** is scanned by one worker on every path. Scanning it in

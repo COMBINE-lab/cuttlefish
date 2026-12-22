@@ -188,9 +188,15 @@ graph tables can impose a higher workload-dependent minimum, so this is not a
 hard operating-system memory limit.
 
 Inputs presenting fewer files than the requested worker count — typically a
-handful of large FASTQ files — are streamed: one reader thread per file handles
-decompression and record assembly while every requested worker performs the
-minimizer scan and bucket packing.
+handful of large FASTQ files, or one large FASTA — are cut into pieces at
+record boundaries when they are uncompressed files, so that a single file keeps
+every worker busy: each worker parses pieces, runs the minimizer scan and packs
+buckets, and hands full batches to workers with nothing left to parse. A FASTQ
+file is cut where a four-line record starts; if a piece does not parse
+cleanly, as with FASTQ whose lines are wrapped, the inputs are streamed. They
+are also streamed when any of them is a pipe, or compressed and larger than a
+few MiB: one reader thread per file handles decompression and record assembly
+while the other workers perform the minimizer scan and bucket packing.
 
 Gzipped input decompresses in parallel, and the whole gzip family is handled by
 one decoder: BGZF's independent members decode block-parallel, and a plain

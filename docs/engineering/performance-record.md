@@ -3610,3 +3610,112 @@ which made partitioning slower at 10k: 13.8 to 16.4 s of wall time (+19%)
 and 171 to 213 worker-s (+25%). `#[inline]` on `add_packed` and `#[inline(always)]` on `add_impl`
 restore it (13.5 s).
 
+## One large plain file, parsed in record-aligned pieces
+
+Issue #70's 15.0 GB pangenome FASTA partitioned in 12–15 s at 64 threads on an
+idle 128-core node (2 × Xeon 6710E, two NUMA nodes), and in 16 s at 128
+threads. The streamed partitioner gave the one file one reader, which parses
+plain FASTA at about 1.1 GB/s, and the reader's parse-and-send time was the
+whole phase. It also held half of the remaining threads for decompression the
+file did not need, but freeing them alone changed nothing (see
+[issue-70-analysis.md](issue-70-analysis.md)). The same input split into 64
+files partitioned in 6.4 s on a 96-core host.
+
+When the input is fewer files than partition workers, and every input is a
+regular file that is uncompressed, or compressed but under 4 MiB, a chunked
+partitioner now runs instead of the streamed one:
+
+- **Pieces.** Each uncompressed FASTA or FASTQ file is cut into pieces of its
+  length over four per worker, clamped to 8–256 MiB. A file too small for two
+  pieces, a small compressed file and a headerless sequence are read whole.
+  Pieces and whole files are taken largest first.
+- **FASTA boundaries are exact.** The serial parser starts a record at every
+  line that starts with `>`. A piece owns the records whose header line starts
+  in it, finds the first from the first line start at or after its offset, and
+  parses its last record to the end, past its range.
+- **FASTQ boundaries are tested, then proven.** `@` can start a quality line.
+  A piece starts at the first line that begins a four-line record (an `@` line,
+  a sequence, a `+` line, a quality line as long as the sequence, then another
+  `@` line or the end of the file). The unmodified serial parser reads it up to
+  the next such record after its end. That parser ends cleanly only at a record
+  end, and the first piece starts at the file's first record, so when every
+  piece parses cleanly, every boundary is a record end, by induction, and the
+  pieces hold exactly the file's records. If any piece fails, the run goes back
+  to the streamed partitioner, which gives the serial result or error, and
+  `--skip-unreadable` behaves as before. Wrapped FASTQ fails this way, as does a
+  file in which no four-line record starts within 64 MiB after a piece's end.
+- **Every worker parses and scans.** All the partition workers parse items into
+  batches. A full batch goes to the pool when a spare buffer is free, and is
+  scanned where it was filled otherwise. Workers scan handed-over batches
+  before taking another item, and once the items run out they scan what the
+  others hand over. With many pieces this is the direct partitioner, and at the
+  tail it is the streamed one. No thread is set aside for decompression.
+- **Progress counts each byte and record once.** A piece counts only the bytes
+  inside its range, by the furthest offset it has read, and tops up to its end
+  when it finishes. Records count in steps of 4096 per piece and exactly at its
+  end.
+
+`CF3_RS_UNCHUNKED_PARTITION=1` turns the chunked partitioner off, and
+`CF3_RS_PARTITION_CHUNK_BYTES` sets the piece size, both for measurement.
+
+On the 128-core node, release builds of develop and of the change ran
+interleaved, partition only:
+
+| 15.0 GB FASTA | develop | pieces |
+| --- | ---: | ---: |
+| 64 threads, 5 pairs | 12.11–15.32 s, mean 14.04 | 4.51–4.58 s, mean 4.56 |
+| 64 threads on one NUMA node, 3 pairs | 13.81–13.91 s | 4.16–4.18 s |
+| 128 threads, 2 pairs | 15.69–15.94 s | 2.91–2.92 s |
+| `.fa.zst`, 64 threads | 20.79 s | 20.73 s |
+
+The change's binary took 14.19 s with `CF3_RS_UNCHUNKED_PARTITION=1`. At 64
+threads the phase now reads 3.3 GB/s. Parsing takes 12.8–13.6 worker-seconds
+in all, about what the single reader spent, and the scan 258–264
+worker-seconds on 64 workers, against 251–257 on 32. The process's user CPU
+did not grow (241–247 s, against 248–253 s). At 128 threads the scan took
+318 worker-seconds.
+
+Full builds at 64 threads gave the same 185,222,150 unitigs and
+17,394,632,954 bases, and `cuttlefish compare` matched all 185,222,150
+strand-normalized unitigs. The build took 88.5 s, against 100.0 s:
+partitioning 4.6 s, against 15.0 s, and the graph build 83.7 s, against
+84.9 s. The final version, which also frees grown buffers (below), built
+the same graph as 3.1.0 on the 96-core host, under `cuttlefish compare`.
+
+### Memory
+
+A record free of ambiguity codes is one fragment, and the parser holds a
+record whole. So, as on the direct path with many files, up to one record per
+worker can be in memory at once, where the streamed path held one. A batch
+that carries such a fragment grows to hold it, and a buffer keeps its size, so
+the chunked partitioner frees a buffer grown past four times the batch size
+once it has been scanned. On a 12-core laptop, partitioning 2.9 GB of 48 records of
+40–80 Mbp at 12 threads peaked at 6.0–6.1 GB with that, at 6.9–7.0 GB
+without it, and at 5.7 GB streamed: most of the peak is common to both
+paths.
+
+### Left as it was
+
+- **Colored builds** keep one worker per whole source, since pieces of a source
+  would break up its records' grouping in the buckets.
+- **Pipes and compressed input** keep the streamed path, including plain input
+  through a pipe, which cannot be measured or split. A set with one large
+  compressed file streams every file in it.
+- **The streamed split** gives each file a reader, then halves the rest of the
+  budget between decode slots and scan workers; the readers do not scan. Only
+  sets with a pipe or a large compressed file reach it now, but for them it
+  costs most just below the worker count. At 64 threads and k = 63, on a
+  shared 192-thread host (four Xeon Platinum 8160), 60 gzipped FASTA files of
+  60 Mbp each (60 readers, 2 decode slots, 2 scan workers) partitioned in
+  25.0–26.6 s, against 2.2 s on the direct path and 2.3 s for 64 such files.
+  At 48 files the gap to the direct path was 3.3x, at 32 files 1.4x.
+  Deferred: planning large compressed files as whole items of the chunked
+  partitioner once a set has about half as many files as workers. Whole items
+  decode serially, as on the direct path, and hand full batches to idle
+  workers, so every worker would scan; smaller sets would keep the streamed
+  path for its parallel gzip decoding. The threshold, for gzip and zstd, is
+  not measured.
+- **The direct path** still reads each file whole, so one large file among at
+  least as many files as workers is parsed by one worker.
+- **A long record** is scanned by one worker on every path. Scanning it in
+  parts would need care where the parts meet.

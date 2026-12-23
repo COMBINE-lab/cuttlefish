@@ -58,6 +58,23 @@
   I/O". Multi-threaded builds use buckets unless file descriptors run short;
   without them, the timer reads "color-run write" in colored builds and is
   left out of uncolored ones.
+- Local contraction no longer writes the edge matrix while holding a block's
+  lock ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). Most of a
+  pangenome's edges have a φ endpoint, so every subgraph appends to all of the
+  φ row's blocks, and a write that blocked under one of those locks held up
+  every worker. Workers now copy their edges in under the lock, swap a full
+  buffer for an empty one, and leave the write to writer threads, one per 16
+  workers, from 1 to 8. A worker that finds every queued buffer in use waits
+  for one. With the work directory on NFS, on an idle 128-core node, local
+  contraction of the 15 Gbp pangenome at k = 63 and 192 threads took 74–86 s,
+  against 96–113 s. On local NVMe the phase is bound by computation and takes
+  as long as before. On a 4-socket host's SSD at 192 threads, writes into the
+  φ row's one file still bound it. The phase log reports what the writers
+  wrote and how long the workers waited for them. Edges are also grouped by
+  block with a counting sort instead of a sort of 88-byte records. Full builds
+  give the same 185,222,150 unitigs, and colored builds the same color sets.
+  Details are in
+  [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++
   `weight_t` does, so a unitig of more than 65,536 local unitigs failed the

@@ -3719,3 +3719,167 @@ paths.
   least as many files as workers is parsed by one worker.
 - **A long record** is scanned by one worker on every path. Scanning it in
   parts would need care where the parts meet.
+
+## Local contraction's edge output, written outside the block locks
+
+Local contraction's workers append the edges that leave their subgraphs to a
+shared edge matrix: a 256 KiB buffer for each block, under the block's own
+lock, and one container file for each row of blocks. A worker that filled a
+buffer wrote it to the container while it held the block's lock. In issue
+#70's reported build, with its work directory on NFS, workers spent 57% of
+their local-contraction time in this section and in the local-unitig writer
+beside it (see [issue-70-analysis.md](issue-70-analysis.md)). On fast
+storage, edge emission took 2,113 worker-seconds at 192 threads against 142
+at 64, and the phase was no faster.
+
+### Where the time went
+
+A develop build with timers around the block locks and the writes, on the
+issue's input (k = 63, stopped once local contraction completed), on a shared
+192-thread host (four Xeon Platinum 8160). Times other than the phase's are
+summed over the workers:
+
+| | 64 threads | 192 threads |
+| --- | ---: | ---: |
+| Local contraction | 42.1 s | 36.0 s |
+| Edge emission, worker-seconds | 204.5 | 1,992 |
+| The φ row's 128 block locks: wait, hold | 20.6 s, 41.0 s | 1,299.2 s, 276.6 s |
+| The other blocks' locks: wait, hold | 12.6 s, 60.3 s | 82.2 s, 104.7 s |
+| Writes made under the locks | 54.3 s | 295.0 s |
+| Sorting each subgraph's edges by block | 25.1 s | 32.5 s |
+
+- The input gives 335 million edges, 63% of them with a φ endpoint. Every
+  subgraph appends to all 128 of the φ row's blocks: 2,097,152 lock
+  acquisitions for 16,384 subgraphs. An edge record is 74 bytes at k = 63, so
+  the phase writes 24.8 GB of edges, 15.6 GB of them into the φ row's one
+  container file.
+- Writes to one file serialize in the kernel. Buffered writes of 256 KiB
+  reached 1.2 GB/s into one file from one writer and 1.7 GB/s from four,
+  against 4.3 GB/s into four files from four. Writing the φ row therefore
+  takes 9–13 s whichever threads do it, and that time can only overlap the
+  computation.
+- Each local-unitig bucket writer belongs to one worker, so those writers were
+  not contended.
+
+So at 192 threads the workers queued on the φ row's locks: a worker held a φ
+block's lock through its write, and the write waited for the file. Taking the
+writes out of the locks stops one slow write from holding up the other
+workers, but not the file's own rate, which on this host still bounds the
+phase at 192 threads (see the measurements below).
+
+### What changed
+
+- **Writes leave the lock.** A worker holds a block's lock only to copy its
+  records in. When the buffer would overflow, the worker swaps in an empty
+  buffer of its own, and once the lock is released it queues the full one for
+  the writer threads, taking an emptied buffer in exchange.
+- **Writer threads.** One writer thread for every 16 workers, from 1 to 8,
+  writes queued buffers to the containers. Twice as many buffers as there
+  are workers, plus one per writer, can be queued or being written at once,
+  at 256 KiB each: at 64 threads that is 132, room for the φ row's 128 blocks,
+  which fill together. Each worker's own empty buffer is extra. A worker that
+  finds every buffer in use waits for a writer to return one.
+  `CF3_RS_LOCAL_EDGE_WRITERS` sets the number of writer threads; at 0, workers
+  write every full buffer themselves, still outside the lock. At the end, the
+  writer threads also write the partly filled buffers.
+- **Workers wait rather than write.** Workers that write buffers themselves
+  are slow on a network filesystem. The kernel throttles each thread that
+  dirties pages, and a worker's occasional write is paused far longer than
+  the writer threads' steady ones. In two interleaved rounds at 192 threads
+  on such a filesystem, local contraction took 74.4–77.5 s in develop and
+  54.5–62.1 s with writer threads and waiting workers. It took 72.4–86.5 s
+  when every worker wrote its own full buffers outside the lock, and
+  72.0–85.5 s when a worker wrote only the buffers that found the queue
+  full. Those workers wrote 67,710–72,794 buffers at 0.09–0.12 s each.
+- **A counting sort.** Each subgraph's edges were sorted by block as 88-byte
+  records. A counting sort now groups them, and the blocks are visited in the
+  order the subgraph first reaches them, so workers do not walk the φ row in
+  step.
+- **Extents in any order.** A block's extents can now be recorded out of the
+  order its edges were appended. Nothing reads a block as a sequence:
+  contraction reads a column's extents in file order and scans them in
+  parallel, and expansion takes a row's blocks in parallel chunks.
+
+The phase log gains a line on the writers:
+
+```text
+cuttlefish: local edge writers: 4 thread(s) wrote 100506 buffer(s), 24.774 GB, in 25.016s; workers waited 0.039s for an empty buffer; at most 132 queued
+```
+
+### Measurements
+
+On an idle 128-core node (2 × Xeon 6710E, two NUMA nodes), release builds of
+develop and the change ran three rounds each, alternating which went first,
+every run stopped once local contraction completed. The work directory was on
+the node's NVMe drive, or on a shared network filesystem mounted over NFSv3.
+Phase CPU is the phase's wall time times the cores it kept busy; edge emission
+is in worker-seconds.
+
+| Storage | Threads | Build | Local contraction | Phase CPU | Edge emission |
+| --- | ---: | --- | ---: | ---: | ---: |
+| NVMe | 64 | develop | 37.60–38.90 s | 2,353–2,449 s | 82.5–84.7 |
+| NVMe | 64 | change | 37.45–37.60 s | 2,370–2,394 s | 62.5–63.4 |
+| NVMe | 192 | develop | 28.18–31.22 s | 3,416–3,462 s | 323.9–350.6 |
+| NVMe | 192 | change | 28.31–32.85 s | 3,427–3,472 s | 341.2–365.8 |
+| NFS | 64 | develop | 68.02–102.59 s | 2,286–2,344 s | 105.8–1,483.5 |
+| NFS | 64 | change | 74.45–85.33 s | 2,472–2,554 s | 163.7–748.2 |
+| NFS | 192 | develop | 95.58–113.22 s | 2,923–3,014 s | 10,961.1–13,459.4 |
+| NFS | 192 | change | 73.58–85.84 s | 3,151–3,275 s | 3,965.1–6,432.3 |
+
+- On the node's NVMe drive the phase is bound by computation: 63 of 64 cores
+  at 64 threads. 192 threads oversubscribe the 128 cores, and rounds vary by
+  3–4.5 s: round by round, the change took 4.7 s longer, 2.9 s less and
+  2.4 s longer than develop, for the same phase CPU. Its workers waited
+  0.0–0.5 s in all for an empty buffer at 64 threads, and 45–72 s at 192,
+  when the writers fell behind the φ row's one file. The queue peaked at
+  132–147 buffers and at 474–486.
+- On NFS, at 192 threads, the change was faster in every round, by 21.6,
+  21.8 and 39.6 s: 26% on average. The workers waited 3,777–6,268 s in all
+  for an empty buffer, against 10,961–13,459 worker-seconds of develop's
+  edge emission, and the queue peaked at 576 buffers: all 392 in flight,
+  and the full buffers of 184 waiting workers. The phase used 8% more CPU. At 64 threads the filesystem
+  varied more than the builds did: develop's rounds took 68–103 s.
+- Lock-profiled at 192 threads on NVMe, one run each, a version with the
+  same locking held the block locks for 82.2 s in all, against develop's
+  93.8 s, and waited on them for 290.1 s, against 341.9 s. On this storage
+  the writes were a small part of the holds; the waits come from copying
+  under the locks with more threads than cores.
+
+On the shared 192-thread host, quiet for these runs, with the work directory
+on ext4 on an SSD, three rounds each:
+
+| Threads | Build | Local contraction | Phase CPU | Edge emission |
+| ---: | --- | ---: | ---: | ---: |
+| 64 | develop | 36.64–37.44 s | 2,192–2,242 s | 138.2–146.6 |
+| 64 | change | 36.32–36.51 s | 2,243–2,277 s | 96.8–103.2 |
+| 192 | develop | 34.83–37.10 s | 4,256–4,381 s | 1,754.0–2,019.8 |
+| 192 | change | 35.39–36.73 s | 4,084–4,395 s | 1,505.7–1,730.3 |
+
+- At 64 threads the change was faster in every round, by 0.7 s on average.
+- At 192 threads the time moved rather than shrank: the workers waited
+  1,374–1,600 s in all for an empty buffer, about the 1,299 s develop's
+  workers waited for the φ row's locks in the profile above, and the eight
+  writers were busy for three quarters of the phase. On this storage, the rate at which the φ row's one file
+  takes writes bounds the phase at 192 threads.
+
+Full builds at 64 threads, on the shared 192-thread host, gave the same graph
+as develop, uncolored from the FASTA and colored from the same input split
+into 64 files: 185,222,150 unitigs and 17,394,632,954 bases, all 185,222,150
+strand-normalized unitigs matched by `cuttlefish compare`, and, colored, the
+same 34,512,347 distinct color sets.
+
+### Left as it was
+
+- **The φ row's one file.** Writes into it still serialize in the kernel,
+  and on the 192-thread host that bounds the phase at 192 threads. Splitting
+  the row across several files would let them run in parallel, but the
+  readers expect one container per row.
+- **Lock waits beyond one thread per core.** With 192 threads on 128 cores,
+  copying under the block locks still waits 290 s in all, as lock holders are
+  descheduled. Several buffers for each φ block, chosen by worker, would
+  spread the busiest of them.
+- **Trivial unitigs** are written at an atomic offset into one FASTA file, and
+  those writes serialize too: 19 worker-seconds at 64 threads and 41 at 192
+  on the shared host.
+- **Discontinuity contraction** still writes the edges it appends under the
+  block's lock.

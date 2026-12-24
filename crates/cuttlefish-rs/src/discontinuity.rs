@@ -907,17 +907,94 @@ fn edge_container_axis() -> EdgeContainerAxis {
     )
 }
 
+/// How many files the φ row's blocks are spread over under the row axis, one
+/// per group of adjacent columns.
+///
+/// Most edges have a φ endpoint (63% at k = 63 on the HPRC release 2
+/// pangenome), so the φ row holds most of the matrix's bytes, and every local
+/// subgraph appends to all of its blocks. Kept in one file, like any other
+/// row, its writes serialize on that file: a buffered write takes the file's
+/// inode lock, so several threads write one file little faster than one does.
+/// Spread over several files, the φ row is written in parallel, while each of
+/// its blocks still lies in a single file. Nothing reads the φ row as a
+/// whole: contraction reads one φ block per column, and expansion reads each
+/// partition's φ block alone.
+const DEFAULT_PHI_EDGE_FILES: usize = 8;
+
+/// The φ row's file count: `CF3_RS_PHI_EDGE_FILES` overrides
+/// `DEFAULT_PHI_EDGE_FILES`, and 1 keeps the φ row in one file like every
+/// other row.
+fn phi_edge_file_count() -> usize {
+    static FILES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FILES.get_or_init(|| {
+        std::env::var("CF3_RS_PHI_EDGE_FILES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&files| files > 0)
+            .unwrap_or(DEFAULT_PHI_EDGE_FILES)
+    })
+}
+
+/// Which file each block of the matrix goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EdgeContainerPlan {
+    /// Files shared out among the rows (or columns): one each where the
+    /// descriptor budget allows, otherwise fewer, taken round-robin.
+    axis_files: usize,
+    /// Column groups the φ row is split into. The first stays in the row's
+    /// own file and each of the others gets a file of its own; 1 when the φ
+    /// row is not split.
+    phi_groups: usize,
+}
+
+impl EdgeContainerPlan {
+    /// Plans the files for a matrix of `partition_count` rows within `budget`
+    /// descriptors, splitting the φ row into up to `phi_files` column groups.
+    ///
+    /// The rows come first: the φ row is split only once every row has a file
+    /// of its own, and only under the row axis, since under the column axis
+    /// its blocks already lie in every column's file. It never has more groups
+    /// than it has blocks.
+    fn new(
+        partition_count: usize,
+        axis: EdgeContainerAxis,
+        budget: usize,
+        phi_files: usize,
+    ) -> Self {
+        let axis_files = partition_count.min(budget.max(1));
+        let phi_groups = if axis == EdgeContainerAxis::Row && axis_files == partition_count {
+            phi_files
+                .min(partition_count.saturating_sub(1))
+                .min(budget.saturating_add(1).saturating_sub(axis_files))
+                .max(1)
+        } else {
+            1
+        };
+        Self {
+            axis_files,
+            phi_groups,
+        }
+    }
+
+    fn files(&self) -> usize {
+        self.axis_files + self.phi_groups - 1
+    }
+}
+
 /// The physical files backing the edge matrix.
 ///
 /// One file per container rather than one per block, cutting a 129x129 matrix
-/// from 16,641 files to 129. Appends reserve space with an atomic cursor and
-/// then pwrite, so no container-wide lock is held and nothing is opened or
-/// closed per flush.
+/// from 16,641 files to 129, and to 136 with the φ row in eight. Appends
+/// reserve space with an atomic cursor and then pwrite, so no container-wide
+/// lock is held and nothing is opened or closed per flush.
 #[derive(Debug)]
 struct EdgeContainers {
+    /// The rows' (or columns') files, then the φ row's other groups' files.
     files: Vec<EdgeContainerFile>,
     axis: EdgeContainerAxis,
     partition_count: usize,
+    axis_files: usize,
+    phi_groups: usize,
 }
 
 #[derive(Debug)]
@@ -936,15 +1013,36 @@ impl EdgeContainers {
             .saturating_sub(current_open_file_count())
             .saturating_sub(RESERVED_NON_MATRIX_DESCRIPTORS)
             / 2;
-        let container_count = partition_count.min(budget.max(1));
-        if container_count < partition_count {
+        let axis = edge_container_axis();
+        let plan = EdgeContainerPlan::new(partition_count, axis, budget, phi_edge_file_count());
+        if plan.axis_files < partition_count {
             eprintln!(
-                "cuttlefish: descriptor budget allows {container_count} edge-matrix container(s) rather than {partition_count}"
+                "cuttlefish: descriptor budget allows {} edge-matrix container(s) rather than {partition_count}",
+                plan.axis_files
             );
         }
-        let mut files = Vec::with_capacity(container_count);
-        for index in 0..container_count {
-            let path = dir.join(format!("{index:05}.edge"));
+        eprintln!(
+            "cuttlefish: edge matrix in {} file(s), the φ row's blocks in {} of them",
+            plan.files(),
+            plan.phi_groups
+        );
+        Self::create_with(dir, partition_count, axis, plan)
+    }
+
+    fn create_with(
+        dir: &Path,
+        partition_count: usize,
+        axis: EdgeContainerAxis,
+        plan: EdgeContainerPlan,
+    ) -> Result<Self, SerialCollationError> {
+        // Row (or column) `index` keeps the name it has always had; the φ
+        // row's other groups are named for row 0 and their group.
+        let names = (0..plan.axis_files)
+            .map(|index| format!("{index:05}.edge"))
+            .chain((1..plan.phi_groups).map(|group| format!("00000-{group:02}.edge")));
+        let mut files = Vec::with_capacity(plan.files());
+        for name in names {
+            let path = dir.join(name);
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -963,23 +1061,43 @@ impl EdgeContainers {
         }
         Ok(Self {
             files,
-            axis: edge_container_axis(),
+            axis,
             partition_count,
+            axis_files: plan.axis_files,
+            phi_groups: plan.phi_groups,
         })
     }
 
     #[inline]
     fn container_index(&self, block_index: usize) -> usize {
+        let row = block_index / self.partition_count;
+        let col = block_index % self.partition_count;
         let axis_index = match self.axis {
-            EdgeContainerAxis::Row => block_index / self.partition_count,
-            EdgeContainerAxis::Column => block_index % self.partition_count,
+            EdgeContainerAxis::Row => {
+                if row == 0 && self.phi_groups > 1 {
+                    let group = self.phi_group(col);
+                    if group != 0 {
+                        return self.axis_files + group - 1;
+                    }
+                }
+                row
+            }
+            EdgeContainerAxis::Column => col,
         };
         // One file per row is the natural mapping and what a normal descriptor
         // limit allows. Under a tight one, rows share files: the cursor is
         // atomic so concurrent appends stay safe, and a shared container only
         // costs read locality, because a row's planned runs simply see the
         // other rows' bytes as gaps.
-        axis_index % self.files.len()
+        axis_index % self.axis_files
+    }
+
+    /// The column group of the φ row's block in column `col`. Its blocks are
+    /// in columns `1..partition_count`, split into runs of adjacent columns
+    /// as even as they divide.
+    #[inline]
+    fn phi_group(&self, col: usize) -> usize {
+        col.saturating_sub(1) * self.phi_groups / (self.partition_count - 1)
     }
 
     #[inline]
@@ -1697,14 +1815,15 @@ impl EdgeAppendScratch {
 ///
 /// Local contraction's workers all append to the same block buffers. Most
 /// edges have a φ endpoint, so every subgraph appends to all of the φ row's
-/// blocks, and the whole row lives in one container file. A worker used to
-/// write a full buffer while holding its block's lock, so the other workers
-/// waited for that write, and for the file's own lock behind it. On the HPRC
-/// release 2 pangenome at k = 63 and 192 threads, workers spent 1,299 s
-/// waiting for the φ row's locks, against 21 s at 64 threads. Now a worker
-/// swaps an empty buffer in under the lock and, once it is released, queues
-/// the full one in exchange for an emptied one. A slow write then holds up
-/// only its writer thread, and the workers only once the queue is full.
+/// blocks, which once shared one container file (see `DEFAULT_PHI_EDGE_FILES`).
+/// A worker used to write a full buffer while holding its block's lock, so
+/// the other workers waited for that write, and for the file's own lock
+/// behind it. On the HPRC release 2 pangenome at k = 63 and 192 threads,
+/// workers spent 1,299 s waiting for the φ row's locks, against 21 s at 64
+/// threads. Now a worker swaps an empty buffer in under the lock and, once it
+/// is released, queues the full one in exchange for an emptied one. A slow
+/// write then holds up only its writer thread, and the workers only once the
+/// queue is full.
 ///
 /// A worker that finds the queue full waits for a writer rather than write
 /// the buffer itself. Where storage throttles its writers, as a network
@@ -1937,6 +2056,16 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
     }
 
     fn create(dir: &Path, vertex_partitions: usize) -> Result<Self, SerialCollationError> {
+        Self::create_with_containers(dir, vertex_partitions, EdgeContainers::create)
+    }
+
+    /// `create`, with the files made by `containers`, given the directory and
+    /// the partition count; tests use it to choose the layout.
+    fn create_with_containers(
+        dir: &Path,
+        vertex_partitions: usize,
+        containers: impl FnOnce(&Path, usize) -> Result<EdgeContainers, SerialCollationError>,
+    ) -> Result<Self, SerialCollationError> {
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|source| SerialCollationError::Io {
                 path: dir.to_path_buf(),
@@ -1949,7 +2078,7 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
         })?;
         let partition_count = vertex_partitions + 1;
         let record_len = discontinuity_edge_record_len::<K>();
-        let containers = Arc::new(EdgeContainers::create(dir, partition_count)?);
+        let containers = Arc::new(containers(dir, partition_count)?);
         let mut blocks = Vec::with_capacity(partition_count * partition_count);
         blocks.resize_with(partition_count * partition_count, || BlockedEdgeBlock {
             record_len,
@@ -15499,15 +15628,47 @@ mod local_edge_writer_tests {
         expected
     }
 
+    /// A matrix of `VERTEX_PARTITIONS` partitions in row files, with the φ
+    /// row split into `phi_files` column groups.
+    fn matrix_with_phi_files(directory: &Path, phi_files: usize) -> BlockedEdgeMatrix<31> {
+        BlockedEdgeMatrix::<31>::create_with_containers(
+            directory,
+            VERTEX_PARTITIONS,
+            |dir, partition_count| {
+                let plan = EdgeContainerPlan::new(
+                    partition_count,
+                    EdgeContainerAxis::Row,
+                    1 << 20,
+                    phi_files,
+                );
+                EdgeContainers::create_with(dir, partition_count, EdgeContainerAxis::Row, plan)
+            },
+        )
+        .unwrap()
+    }
+
     /// Runs `WORKERS` threads appending through `writers` writer threads, with
-    /// buffers of `buffer_records` records, then reads every block back. With
-    /// `late_writers`, the writer threads start only once a worker is waiting
-    /// on a full queue. Returns how many buffers the writer threads wrote and
-    /// how long, in nanoseconds, the workers waited for an empty one.
-    fn append_and_read(writers: usize, buffer_records: usize, late_writers: bool) -> (u64, u64) {
-        let directory = scratch_dir(&format!("w{writers}-r{buffer_records}-l{late_writers}"));
-        let mut matrix = BlockedEdgeMatrix::<31>::create(&directory, VERTEX_PARTITIONS).unwrap();
+    /// buffers of `buffer_records` records and the φ row in `phi_files`
+    /// files, then reads every block back. With `late_writers`, the writer
+    /// threads start only once a worker is waiting on a full queue. Returns
+    /// how many buffers the writer threads wrote and how long, in
+    /// nanoseconds, the workers waited for an empty one.
+    fn append_and_read(
+        writers: usize,
+        buffer_records: usize,
+        late_writers: bool,
+        phi_files: usize,
+    ) -> (u64, u64) {
+        let directory = scratch_dir(&format!(
+            "w{writers}-r{buffer_records}-l{late_writers}-p{phi_files}"
+        ));
+        let mut matrix = matrix_with_phi_files(&directory, phi_files);
         let partition_count = matrix.partition_count();
+        assert_eq!(matrix.containers.phi_groups, phi_files);
+        assert_eq!(
+            fs::read_dir(&directory).unwrap().count(),
+            partition_count + phi_files - 1
+        );
         let record_len = discontinuity_edge_record_len::<31>();
         let mut appenders = ConcurrentBlockedEdgeWriters::new(&matrix);
         appenders.buffer_bytes = buffer_records * record_len;
@@ -15609,6 +15770,47 @@ mod local_edge_writer_tests {
         read_back.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
         assert_eq!(read_back.len(), expected.len());
         assert!(read_back == expected, "edges differ after the round trip");
+
+        // Each of the φ row's files took its own column group's edges, and a
+        // pass over the whole row, which plans each file on its own, reads
+        // them all back.
+        let phi_blocks = (1..partition_count)
+            .map(|col| (col, matrix.blocks[col].extents.as_slice()))
+            .collect::<Vec<_>>();
+        let mut phi_files_used = phi_blocks
+            .iter()
+            .filter(|(_, extents)| !extents.is_empty())
+            .map(|(block, _)| matrix.containers.container_index(*block))
+            .collect::<Vec<_>>();
+        phi_files_used.sort_unstable();
+        phi_files_used.dedup();
+        assert_eq!(phi_files_used.len(), phi_files);
+        let pass = matrix.containers.read_pass(&phi_blocks).unwrap();
+        let phi_blocks = &phi_blocks;
+        let mut phi_read = pass
+            .extents()
+            .flat_map(|(slot, bytes)| {
+                bytes.chunks_exact(record_len).map(move |encoded| {
+                    (phi_blocks[slot].0, decode_discontinuity_edge::<31>(encoded))
+                })
+            })
+            .chain((1..partition_count).flat_map(|col| {
+                matrix.blocks[col]
+                    .buffer
+                    .chunks_exact(record_len)
+                    .map(move |encoded| (col, decode_discontinuity_edge::<31>(encoded)))
+            }))
+            .collect::<Vec<_>>();
+        phi_read.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
+        assert!(
+            phi_read
+                == expected
+                    .iter()
+                    .filter(|(block, _)| *block < partition_count)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            "the φ row differs when read as a pass"
+        );
         assert_eq!(matrix.stats.edges, expected.len() as u64);
         assert_eq!(
             matrix.stats.phi_edges,
@@ -15628,32 +15830,122 @@ mod local_edge_writer_tests {
         written
     }
 
+    /// The φ row in one file, in two column groups, and with each of its
+    /// three blocks in a file of its own.
+    const PHI_FILES: [usize; 3] = [1, 2, 3];
+
     #[test]
     fn writer_threads_write_every_edge_once() {
-        // Small buffers, so every worker swaps and hands off many times, and
-        // the block given 40 edges per call overflows its buffer twice within
-        // one hold.
-        append_and_read(2, 16, false);
-        append_and_read(1, 7, false);
-        // The production buffer size: only the final partial buffers spill.
-        append_and_read(2, BLOCKED_EDGE_WRITE_BUFFER_BYTES / 24, false);
+        for phi_files in PHI_FILES {
+            // Small buffers, so every worker swaps and hands off many times,
+            // and the block given 40 edges per call overflows its buffer
+            // twice within one hold.
+            append_and_read(2, 16, false, phi_files);
+            append_and_read(1, 7, false, phi_files);
+            // The production buffer size: only the final partial buffers
+            // spill.
+            append_and_read(2, BLOCKED_EDGE_WRITE_BUFFER_BYTES / 24, false, phi_files);
+        }
     }
 
     #[test]
     fn workers_wait_for_the_writers_when_the_queue_is_full() {
-        // With the writers held back until the queue is full, the workers
-        // wait for them, and every edge still arrives once.
-        let (written, waited) = append_and_read(2, 16, true);
-        assert!(
-            written > 0 && waited > 0,
-            "writers wrote {written} buffer(s), workers waited {waited} ns"
-        );
+        for phi_files in PHI_FILES {
+            // With the writers held back until the queue is full, the
+            // workers wait for them, and every edge still arrives once.
+            let (written, waited) = append_and_read(2, 16, true, phi_files);
+            assert!(
+                written > 0 && waited > 0,
+                "writers wrote {written} buffer(s), workers waited {waited} ns"
+            );
+        }
     }
 
     #[test]
     fn workers_write_their_own_buffers_without_writer_threads() {
-        append_and_read(0, 16, false);
-        append_and_read(0, BLOCKED_EDGE_WRITE_BUFFER_BYTES / 24, false);
+        for phi_files in PHI_FILES {
+            append_and_read(0, 16, false, phi_files);
+            append_and_read(0, BLOCKED_EDGE_WRITE_BUFFER_BYTES / 24, false, phi_files);
+        }
+    }
+
+    #[test]
+    fn the_phi_row_splits_by_column_group_within_the_descriptor_budget() {
+        let plan = |partitions, axis, budget, phi_files| {
+            let plan = EdgeContainerPlan::new(partitions, axis, budget, phi_files);
+            (plan.axis_files, plan.phi_groups, plan.files())
+        };
+        let row = EdgeContainerAxis::Row;
+        // The build's 128 vertex partitions and φ.
+        let partitions = DEFAULT_VERTEX_PARTITIONS + 1;
+        assert_eq!(plan(partitions, row, 1 << 20, 8), (129, 8, 136));
+        assert_eq!(plan(partitions, row, usize::MAX, 8), (129, 8, 136));
+        assert_eq!(plan(partitions, row, 136, 8), (129, 8, 136));
+        // Every row gets a file of its own first; the φ row then takes what
+        // is left, and is not split when rows have to share.
+        assert_eq!(plan(partitions, row, 132, 8), (129, 4, 132));
+        assert_eq!(plan(partitions, row, 129, 8), (129, 1, 129));
+        assert_eq!(plan(partitions, row, 64, 8), (64, 1, 64));
+        assert_eq!(plan(partitions, row, 0, 8), (1, 1, 1));
+        // Never more groups than the φ row has blocks; one keeps one file.
+        assert_eq!(plan(4, row, 1 << 20, 8), (4, 3, 6));
+        assert_eq!(plan(partitions, row, 1 << 20, 1), (129, 1, 129));
+        assert_eq!(plan(1, row, 1 << 20, 8), (1, 1, 1));
+        // Under the column axis the φ row already lies in every column's file.
+        assert_eq!(
+            plan(partitions, EdgeContainerAxis::Column, 1 << 20, 8),
+            (129, 1, 129)
+        );
+
+        // At the build's shape, each group is 16 adjacent columns in a file
+        // of its own, the first in the φ row's own file, and every other row
+        // keeps its file.
+        let directory = scratch_dir("phi-groups");
+        fs::create_dir_all(&directory).unwrap();
+        let containers = EdgeContainers::create_with(
+            &directory,
+            partitions,
+            row,
+            EdgeContainerPlan::new(partitions, row, 1 << 20, 8),
+        )
+        .unwrap();
+        let mut names = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names.len(), 136);
+        assert_eq!(
+            &names[..8],
+            [
+                "00000-01.edge",
+                "00000-02.edge",
+                "00000-03.edge",
+                "00000-04.edge",
+                "00000-05.edge",
+                "00000-06.edge",
+                "00000-07.edge",
+                "00000.edge"
+            ]
+        );
+        assert_eq!(names[135], "00128.edge");
+        for col in 1..partitions {
+            let group = (col - 1) / 16;
+            let file = if group == 0 {
+                0
+            } else {
+                partitions + group - 1
+            };
+            assert_eq!(containers.container_index(col), file, "φ column {col}");
+            assert_eq!(containers.path_for(col), containers.files[file].path);
+        }
+        for row in 1..partitions {
+            for col in row..partitions {
+                assert_eq!(containers.container_index(row * partitions + col), row);
+            }
+        }
+        drop(containers);
+        fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]

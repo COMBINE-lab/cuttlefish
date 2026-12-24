@@ -68,12 +68,28 @@
   for one. With the work directory on NFS, on an idle 128-core node, local
   contraction of the 15 Gbp pangenome at k = 63 and 192 threads took 74–86 s,
   against 96–113 s. On local NVMe the phase is bound by computation and takes
-  as long as before. On a 4-socket host's SSD at 192 threads, writes into the
-  φ row's one file still bound it. The phase log reports what the writers
-  wrote and how long the workers waited for them. Edges are also grouped by
-  block with a counting sort instead of a sort of 88-byte records. Full builds
+  as long as before. On a 4-socket host's SSD at 192 threads it also takes as
+  long as before. The phase log reports what the writers wrote and how long
+  the workers waited for them. Edges are also grouped by block with a
+  counting sort instead of a sort of 88-byte records. Full builds
   give the same 185,222,150 unitigs, and colored builds the same color sets.
   Details are in
+  [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
+- The edge matrix's φ row is spread over eight files
+  ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). The row holds
+  the edges with a φ endpoint, 15.6 GB of the 24.8 GB that local contraction
+  writes for the 15 Gbp pangenome at k = 63, and writes into one file
+  serialize, so the writer threads could not write it in parallel. Its blocks
+  now go to one file for each group of adjacent columns. With the work
+  directory on NFS, on an idle 128-core node, local contraction at 192 threads
+  took 100–112 s, against 164–221 s with the row in one file, in interleaved
+  runs on a day the filesystem was slower than for the measurement above. On
+  local NVMe it takes as long as before. On a 4-socket host's SSD it took 2%
+  less time at 64 threads, and as long as before at 192, where the workers no
+  longer waited for the writers: the φ row's file was not what bound the phase
+  there. The matrix opens seven more files, and keeps the row in one file when
+  file descriptors run short. Full builds give the same 185,222,150 unitigs,
+  and colored builds the same color sets. Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++

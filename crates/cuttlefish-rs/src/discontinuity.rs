@@ -12227,13 +12227,23 @@ struct PathInfoSlot<const K: usize> {
 // The `tag` atomic is the publication protocol: a writer claims a slot by
 // CAS on the tag, fully initializes `key` and `value`, then releases the
 // final tag; readers acquire the tag before touching either cell and never
-// read a slot whose tag still marks it in-progress. `MaybeUninit` is never
-// observed uninitialized outside that window.
+// read a slot whose tag still marks it in-progress. A tag from an earlier
+// generation marks the slot free, so `MaybeUninit` is never observed
+// uninitialized outside that window.
 unsafe impl<const K: usize> Sync for PathInfoSlot<K> {}
 
+/// The K > 31 expansion table.
+///
+/// A tag's top 16 bits are the generation it was written in, and only tags
+/// of the current generation are live: clearing the table between
+/// partitions bumps the generation instead of storing to every slot, as
+/// the compact table's epochs do. The table is sized for the largest
+/// partition, at half load at most.
 struct ConcurrentPathInfoTable<const K: usize> {
     slots: Vec<PathInfoSlot<K>>,
     mask: usize,
+    /// The live generation, in `1..=MAX_GENERATION`.
+    generation: AtomicU64,
 }
 
 struct CompactPathInfoSlot {
@@ -12552,49 +12562,71 @@ impl<const K: usize> ExpansionPathInfoTable<K> {
 }
 
 impl<const K: usize> ConcurrentPathInfoTable<K> {
-    const EMPTY: u64 = 0;
+    /// A tag's low bits: 1 while the slot is being written, otherwise the
+    /// key's fingerprint, at least 2. A never-written slot's tag is 0, of
+    /// generation 0, which is never live.
+    const STATE_BITS: u32 = 48;
     const BUSY: u64 = 1;
+    const MAX_GENERATION: u64 = (1 << (64 - Self::STATE_BITS)) - 1;
 
     fn with_max_entries(max_entries: usize) -> Self {
         let capacity = max_entries.saturating_mul(2).next_power_of_two().max(8);
         Self {
             slots: (0..capacity)
                 .map(|_| PathInfoSlot {
-                    tag: AtomicU64::new(Self::EMPTY),
+                    tag: AtomicU64::new(0),
                     key: UnsafeCell::new(MaybeUninit::uninit()),
                     value: UnsafeCell::new(MaybeUninit::uninit()),
                 })
                 .collect(),
             mask: capacity - 1,
+            generation: AtomicU64::new(1),
         }
     }
 
+    /// The published tag of `vertex` in `generation`. The fingerprint takes
+    /// the hash's high bits; its low bits pick the slot.
     #[inline]
-    fn tag(vertex: Kmer<K>) -> u64 {
-        vertex.hash64(0).wrapping_add(2).max(2)
+    fn tag(generation: u64, vertex: Kmer<K>) -> u64 {
+        (generation << Self::STATE_BITS) | (vertex.hash64(0) >> (64 - Self::STATE_BITS)).max(2)
     }
 
+    #[inline]
+    fn busy(generation: u64) -> u64 {
+        (generation << Self::STATE_BITS) | Self::BUSY
+    }
+
+    /// Whether `tag` holds a live entry, or a write of one, in `generation`.
+    #[inline]
+    fn is_live(tag: u64, generation: u64) -> bool {
+        tag >> Self::STATE_BITS == generation
+    }
+
+    /// Empties the table by starting a new generation; every slot is
+    /// rewritten only once the generations run out.
     fn clear(&self) {
-        self.slots
-            .par_iter()
-            .for_each(|slot| slot.tag.store(Self::EMPTY, Ordering::Relaxed));
+        let mut next = self.generation.load(Ordering::Relaxed) + 1;
+        if next > Self::MAX_GENERATION {
+            self.slots
+                .par_iter()
+                .for_each(|slot| slot.tag.store(0, Ordering::Relaxed));
+            next = 1;
+        }
+        self.generation.store(next, Ordering::Relaxed);
     }
 
     fn insert(&self, vertex: Kmer<K>, value: PathInfo<K>) -> bool {
-        let tag = Self::tag(vertex);
+        let generation = self.generation.load(Ordering::Relaxed);
+        let tag = Self::tag(generation, vertex);
+        let busy = Self::busy(generation);
         let mut idx = vertex.hash64(0) as usize & self.mask;
         loop {
             let slot = &self.slots[idx];
             let observed = slot.tag.load(Ordering::Acquire);
-            if observed == Self::EMPTY {
+            if !Self::is_live(observed, generation) {
                 if slot
                     .tag
-                    .compare_exchange(
-                        Self::EMPTY,
-                        Self::BUSY,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
+                    .compare_exchange(observed, busy, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
                     unsafe {
@@ -12611,7 +12643,7 @@ impl<const K: usize> ConcurrentPathInfoTable<K> {
                 // re-examining the slot on a failed exchange.
                 continue;
             }
-            if observed == Self::BUSY {
+            if observed == busy {
                 std::hint::spin_loop();
                 continue;
             }
@@ -12623,15 +12655,17 @@ impl<const K: usize> ConcurrentPathInfoTable<K> {
     }
 
     fn get(&self, vertex: Kmer<K>) -> Option<PathInfo<K>> {
-        let tag = Self::tag(vertex);
+        let generation = self.generation.load(Ordering::Relaxed);
+        let tag = Self::tag(generation, vertex);
+        let busy = Self::busy(generation);
         let mut idx = vertex.hash64(0) as usize & self.mask;
         loop {
             let slot = &self.slots[idx];
             let observed = slot.tag.load(Ordering::Acquire);
-            if observed == Self::EMPTY {
+            if !Self::is_live(observed, generation) {
                 return None;
             }
-            if observed == Self::BUSY {
+            if observed == busy {
                 std::hint::spin_loop();
                 continue;
             }
@@ -16265,6 +16299,49 @@ mod parallel_discontinuity_tests {
     fn partition_table_drain_reads_and_empties_only_claimed_slots() {
         check_claimed_drain::<31>();
         check_claimed_drain::<63>();
+    }
+
+    #[test]
+    fn wide_path_info_table_survives_collisions_and_generation_wraps() {
+        type Table = ConcurrentPathInfoTable<63>;
+        let table = Table::with_max_entries(6);
+        assert_eq!(table.slots.len(), 16);
+        // Two keys that hash to the same slot, so one probes past the other.
+        let mut first_by_slot = vec![None; table.slots.len()];
+        let (first, second) = (1u128..)
+            .find_map(|bits| {
+                let slot = Kmer::<63>::from_bits(bits).hash64(0) as usize & table.mask;
+                match first_by_slot[slot] {
+                    Some(first) => Some((Kmer::<63>::from_bits(first), Kmer::from_bits(bits))),
+                    None => {
+                        first_by_slot[slot] = Some(bits);
+                        None
+                    }
+                }
+            })
+            .unwrap();
+        let info = |generation: u64, offset| PathInfo::<63> {
+            path_id: Kmer::from_bits(u128::from(generation) * 1_000 + offset),
+            rank: generation + 1,
+            exit_side: Side::Back,
+            is_cycle: offset == 2,
+        };
+        // Start a few generations short of the wrap, so the loop crosses it
+        // and every slot is rewritten once.
+        table
+            .generation
+            .store(Table::MAX_GENERATION - 3, Ordering::Relaxed);
+        for round in 0..8u64 {
+            table.clear();
+            assert!(table.get(first).is_none() && table.get(second).is_none());
+            let generation = table.generation.load(Ordering::Relaxed);
+            assert!((1..=Table::MAX_GENERATION).contains(&generation));
+            assert!(table.insert(first, info(round, 1)));
+            assert!(table.insert(second, info(round, 2)));
+            assert!(!table.insert(first, info(round, 3)));
+            assert_eq!(table.get(first), Some(info(round, 1)));
+            assert_eq!(table.get(second), Some(info(round, 2)));
+        }
     }
 
     /// Writes three buckets through the background writer, one of them empty,

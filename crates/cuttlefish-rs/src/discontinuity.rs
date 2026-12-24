@@ -888,9 +888,11 @@ struct BlockedEdgeBlock {
 /// Which axis of the matrix shares a physical file.
 ///
 /// Contraction reads a column and expansion reads a row, so no single choice
-/// makes both sequential. The favoured phase wants every block in the container
-/// it reads and can stream it front to back; the other pays one `pread` per
-/// block. Expansion is the heavier phase, so rows are the default.
+/// makes both sequential. Both read their blocks as record-aligned pieces of
+/// at most `BLOCK_READ_TASK_BYTES`, sorted by where the pieces lie. Under the
+/// favoured axis they all lie in one file, so each worker's share is a
+/// sequential sweep; the other axis reads one block from each of many files.
+/// Expansion is the heavier phase, so rows are the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeContainerAxis {
     Row,
@@ -1142,46 +1144,14 @@ impl EdgeContainers {
         Ok(bytes)
     }
 
-    /// Reads every block in `blocks` and returns the bytes as run buffers plus
-    /// the extent slices that index them.
+    /// Reads every extent of a block on the calling thread, reassembled in
+    /// write order.
     ///
-    /// Blocks sharing a container are swept front to back in one linear pass;
-    /// blocks in separate containers plan independently. So the favoured axis
-    /// streams and the other keeps its scattered reads, with no branch at the
-    /// call site.
-    ///
-    /// Nothing is reassembled per block. Callers that only need each block's
-    /// records — not their contiguity — take the slices directly, which is what
-    /// makes streaming free rather than a memcpy of the whole row.
-    fn read_pass(
-        &self,
-        blocks: &[(usize, &[BlockExtent])],
-    ) -> Result<ContainerPass, SerialCollationError> {
-        let mut by_container: FastHashMap<usize, Vec<(usize, &[BlockExtent])>> =
-            FastHashMap::with_hasher(FastBuildHasher::default());
-        for (slot, (block_index, extents)) in blocks.iter().enumerate() {
-            by_container
-                .entry(self.container_index(*block_index))
-                .or_default()
-                .push((slot, extents));
-        }
-        let mut runs = Vec::new();
-        for (container, group) in by_container {
-            runs.extend(plan_container_runs(container, &group));
-        }
-        let buffers = runs
-            .par_iter()
-            .map(|run| self.read_run(run))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ContainerPass { runs, buffers })
-    }
-
-    /// Reads every extent of a block, reassembled in write order.
-    ///
-    /// This is the scattered path, for the axis that does *not* stream: it
-    /// touches one block in each of ~129 containers. Runs still apply, because
-    /// a block's own extents coalesce whenever it flushed twice with no
-    /// interleaving writer between.
+    /// Only for small blocks: contraction reads each column's diagonal block
+    /// this way. The other blocks are read in parallel tasks; see
+    /// `BlockedEdgeMatrix::push_block_read_tasks`. Extents close together
+    /// still share a read, and a block's own extents coalesce whenever it
+    /// flushed twice with no interleaving writer between.
     fn read_block(
         &self,
         block_index: usize,
@@ -1190,7 +1160,7 @@ impl EdgeContainers {
         let container = self.container_for(block_index);
         let total: usize = extents.iter().map(|extent| extent.len as usize).sum();
         let mut bytes = vec![0u8; total];
-        for run in plan_container_runs(self.container_index(block_index), &[(0, extents)]) {
+        for run in plan_container_runs(self.container_index(block_index), extents) {
             // A run holding one whole extent reads straight into place; only a
             // run that merged several needs the intermediate buffer.
             if let [only] = run.extents.as_slice()
@@ -1232,27 +1202,63 @@ type ExpandedPartition<const K: usize> = (
     u64,
 );
 
-/// Runs merge across gaps below this. Reading a short gap costs less than a
-/// second syscall and a second seek.
+/// Which part of row `partition` an expansion read task holds, and so how
+/// its edges expand.
+#[derive(Debug, Clone, Copy)]
+enum ExpansionBlock {
+    /// Block `(partition, col)` with `col > partition`: each edge's far
+    /// vertex is inferred into `col`'s path-info bucket, and weight-1 edges
+    /// emit.
+    Row(usize),
+    /// Block `(partition, partition)`, the original diagonal edges: weight-1
+    /// edges emit.
+    Diagonal,
+    /// Block `(0, partition)`, the φ edges: weight-1 edges emit.
+    Phi,
+}
+
+/// What every expansion read task of a partition shares.
+struct ExpansionEmitContext<'a, 'w, const K: usize> {
+    map: &'a ExpansionPathInfoTable<K>,
+    vertex_path_info_dir: &'a Path,
+    edge_writers: &'a ConcurrentStitchedCoordWriters<'w>,
+    ranges: &'a [ExternalLocalUnitigRange],
+    range_index: &'a ExternalRangeIndex,
+    ranges_per_bucket: usize,
+    error_path: &'a Path,
+}
+
+/// One expansion worker's reusable buffers.
+struct ExpansionScratch {
+    /// A file task's bytes.
+    read: Vec<u8>,
+    /// Path-info records of the vertices a row task inferred, all for its
+    /// block's column.
+    vertex_records: Vec<u8>,
+    /// Emitted path records, staged per bucket.
+    path_records: Vec<Vec<StitchedCoordRecord>>,
+    /// The buckets `path_records` holds records for.
+    used_path_buckets: Vec<usize>,
+}
+
 /// Descriptors left for everything the edge matrix shares the build with:
 /// the bucket containers still open for reading, local-unitig buckets, stitch
 /// writers and the coordinate-bucket fanout.
 const RESERVED_NON_MATRIX_DESCRIPTORS: usize = 192;
 
+/// Runs merge across gaps below this. Reading a short gap costs less than a
+/// second syscall and a second seek.
 const CONTAINER_READ_GAP_BYTES: u64 = 1024 * 1024;
 
-/// Runs are capped here so a container pass stays parallelisable and its
-/// transient buffers stay bounded.
+/// Runs are capped here so a merged run's transient buffer stays bounded.
 const CONTAINER_RUN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Where one extent's bytes sit inside a planned run.
 #[derive(Debug, Clone, Copy)]
 struct RunExtent {
-    /// Index into the block list the run was planned from.
-    slot: usize,
     /// Offset of these bytes within the run's buffer.
     run_offset: usize,
-    /// Offset of these bytes within the slot's own reassembled block.
+    /// Offset of these bytes within the block, reassembled in write order.
     dest_offset: usize,
     len: usize,
 }
@@ -1266,55 +1272,22 @@ struct ContainerRun {
     extents: Vec<RunExtent>,
 }
 
-/// The bytes one pass read, and the extent slices that index them.
-#[derive(Debug)]
-struct ContainerPass {
-    runs: Vec<ContainerRun>,
-    buffers: Vec<Vec<u8>>,
-}
-
-impl ContainerPass {
-    /// One slice per extent, tagged with the slot it belongs to.
-    ///
-    /// Each slice is a whole number of records, so callers may chunk them
-    /// freely without tracking record boundaries across them.
-    fn extents(&self) -> impl Iterator<Item = (usize, &[u8])> {
-        self.runs
-            .iter()
-            .zip(&self.buffers)
-            .flat_map(|(run, buffer)| {
-                run.extents.iter().map(move |extent| {
-                    (
-                        extent.slot,
-                        &buffer[extent.run_offset..extent.run_offset + extent.len],
-                    )
-                })
-            })
-    }
-}
-
-/// Plans a front-to-back pass over the extents of `blocks`, which must all
-/// share the container `container`.
-///
-/// The favoured axis wants every block in the container it reads, so one linear
-/// pass beats one `pread` per extent; extents interleaving by write order costs
-/// a streaming reader nothing, because it wants all of them anyway. The other
-/// axis passes a single block and still benefits from the coalescing.
-fn plan_container_runs(container: usize, blocks: &[(usize, &[BlockExtent])]) -> Vec<ContainerRun> {
+/// Plans the reads of one block's `extents`, which lie in the container
+/// `container`: extents close together merge into one run, read in a single
+/// call.
+fn plan_container_runs(container: usize, extents: &[BlockExtent]) -> Vec<ContainerRun> {
     let mut placed = Vec::new();
-    for (slot, extents) in blocks {
-        let mut dest_offset = 0usize;
-        for extent in *extents {
-            if extent.len != 0 {
-                placed.push((extent.offset, extent.len, *slot, dest_offset));
-            }
-            dest_offset += extent.len as usize;
+    let mut dest_offset = 0usize;
+    for extent in extents {
+        if extent.len != 0 {
+            placed.push((extent.offset, extent.len, dest_offset));
         }
+        dest_offset += extent.len as usize;
     }
     placed.sort_unstable_by_key(|(offset, ..)| *offset);
 
     let mut runs: Vec<ContainerRun> = Vec::new();
-    for (offset, len, slot, dest_offset) in placed {
+    for (offset, len, dest_offset) in placed {
         let end = offset + len;
         // Reservations within a container are disjoint, so the sorted extents
         // never overlap and `offset >= run_end` always holds.
@@ -1328,7 +1301,6 @@ fn plan_container_runs(container: usize, blocks: &[(usize, &[BlockExtent])]) -> 
             let run_offset = (offset - run.offset) as usize;
             run.len = (end - run.offset) as usize;
             run.extents.push(RunExtent {
-                slot,
                 run_offset,
                 dest_offset,
                 len: len as usize,
@@ -1339,7 +1311,6 @@ fn plan_container_runs(container: usize, blocks: &[(usize, &[BlockExtent])]) -> 
                 offset,
                 len: len as usize,
                 extents: vec![RunExtent {
-                    slot,
                     run_offset: 0,
                     dest_offset,
                     len: len as usize,
@@ -1375,6 +1346,45 @@ enum BlockedReadTask<'a> {
         len: usize,
     },
     Memory(&'a [u8]),
+}
+
+/// The most bytes one block read task covers: a whole number of records, so
+/// a task's bytes never split one.
+const BLOCK_READ_TASK_BYTES: usize = 1024 * 1024;
+
+/// A [`BlockedReadTask`] with the block part it holds and where its bytes
+/// live.
+struct KeyedReadTask<'a, T> {
+    /// `(container, offset)` for a task in a file, and `(usize::MAX, 0)` for
+    /// one in a block's unflushed buffer, so sorting puts files first, each
+    /// front to back.
+    key: (usize, u64),
+    tag: T,
+    record_len: usize,
+    source: BlockedReadTask<'a>,
+}
+
+impl BlockedReadTask<'_> {
+    /// The task's bytes: read into `scratch` from its file, or its buffer
+    /// slice as it is.
+    fn bytes<'b>(&'b self, scratch: &'b mut [u8]) -> Result<&'b [u8], SerialCollationError> {
+        match *self {
+            Self::File {
+                file,
+                path,
+                offset,
+                len,
+            } => {
+                file.read_exact_at(&mut scratch[..len], offset)
+                    .map_err(|source| SerialCollationError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                Ok(&scratch[..len])
+            }
+            Self::Memory(bytes) => Ok(bytes),
+        }
+    }
 }
 
 struct ConcurrentBlockedAppend {
@@ -2196,6 +2206,78 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
             records.push(decode_discontinuity_edge::<K>(encoded));
         }
         Ok(records)
+    }
+
+    /// Appends tasks that together read every record of block `block_id`,
+    /// each tagged `tag`: record-aligned pieces of its extents of at most
+    /// `BLOCK_READ_TASK_BYTES`, then its unflushed buffer in pieces of the
+    /// same size.
+    ///
+    /// Extents already name an offset and length inside an open container,
+    /// so no file is opened and no size is stat'd. Sort the tasks by `key`
+    /// before running them: rayon splits a task vector into contiguous
+    /// ranges, so ordering by where the bytes live is what gives each worker
+    /// a sequential sweep.
+    fn push_block_read_tasks<'a, T: Copy>(
+        &'a self,
+        block_id: usize,
+        tag: T,
+        tasks: &mut Vec<KeyedReadTask<'a, T>>,
+    ) -> Result<(), SerialCollationError> {
+        let block = &self.blocks[block_id];
+        let record_len = block.record_len;
+        let malformed =
+            || SerialCollationError::MalformedCoordBucket(self.containers.path_for(block_id));
+        let flushed: usize = block.extents.iter().map(|e| e.len as usize).sum();
+        let expected = block
+            .edges
+            .checked_mul(record_len)
+            .and_then(|bytes| bytes.checked_sub(block.buffer.len()))
+            .ok_or_else(malformed)?;
+        // Every extent is a whole number of records, as is `bytes_per_task`,
+        // so sub-chunking keeps records aligned.
+        if flushed != expected
+            || block
+                .extents
+                .iter()
+                .any(|extent| !(extent.len as usize).is_multiple_of(record_len))
+        {
+            return Err(malformed());
+        }
+        let bytes_per_task = (BLOCK_READ_TASK_BYTES / record_len).max(1) * record_len;
+        let container_index = self.containers.container_index(block_id);
+        let container = self.containers.container_for(block_id);
+        for extent in &block.extents {
+            let mut done = 0usize;
+            while done < extent.len as usize {
+                let len = bytes_per_task.min(extent.len as usize - done);
+                let offset = extent.offset + done as u64;
+                tasks.push(KeyedReadTask {
+                    key: (container_index, offset),
+                    tag,
+                    record_len,
+                    source: BlockedReadTask::File {
+                        file: &container.file,
+                        path: &container.path,
+                        offset,
+                        len,
+                    },
+                });
+                done += len;
+            }
+        }
+        tasks.extend(
+            block
+                .buffer
+                .chunks(bytes_per_task)
+                .map(|chunk| KeyedReadTask {
+                    key: (usize::MAX, 0),
+                    tag,
+                    record_len,
+                    source: BlockedReadTask::Memory(chunk),
+                }),
+        );
+        Ok(())
     }
 }
 
@@ -3470,78 +3552,24 @@ impl SerialDiscontinuityContractor {
 
         let setup_started = Instant::now();
         let record_len = discontinuity_edge_record_len::<K>();
-        let block_ids = (0..partition)
-            .filter_map(|row| {
-                let block_id = matrix.block_index(row, partition);
-                (matrix.blocks[block_id].edges != 0).then_some(block_id)
-            })
-            .collect::<Vec<_>>();
-        let records_per_task = (1024 * 1024 / record_len).max(1);
-        let bytes_per_task = records_per_task * record_len;
-        // Extents already name an offset and length inside an open container,
-        // so the read tasks are built from them directly: no file is opened and
-        // no size is stat'd per block.
-        //
-        // Unlike expansion this does not materialise the column first: tasks
-        // are read, decoded, contracted and emitted through reusable per-worker
-        // buffers, which is what took contraction from 13.76 s to 9.02 s at
-        // scale. So it stays task-based rather than using a container pass, and
-        // is instead *ordered* by where the bytes are, which is all a streaming
-        // read would have bought it.
+        let bytes_per_task = (BLOCK_READ_TASK_BYTES / record_len).max(1) * record_len;
+        // The column is never materialised: tasks are read, decoded,
+        // contracted and emitted through reusable per-worker buffers, which is
+        // what took contraction from 13.76 s to 9.02 s at scale.
         let mut ordered = Vec::new();
-        for &block_id in &block_ids {
-            let block = &matrix.blocks[block_id];
-            let flushed: usize = block.extents.iter().map(|e| e.len as usize).sum();
-            let expected = block
-                .edges
-                .checked_mul(record_len)
-                .and_then(|bytes| bytes.checked_sub(block.buffer.len()))
-                .ok_or_else(|| {
-                    SerialCollationError::MalformedCoordBucket(matrix.containers.path_for(block_id))
-                })?;
-            if flushed != expected || !flushed.is_multiple_of(record_len) {
-                return Err(SerialCollationError::MalformedCoordBucket(
-                    matrix.containers.path_for(block_id),
-                ));
+        for row in 0..partition {
+            let block_id = matrix.block_index(row, partition);
+            if matrix.blocks[block_id].edges != 0 {
+                matrix.push_block_read_tasks(block_id, (), &mut ordered)?;
             }
-            let container_index = matrix.containers.container_index(block_id);
-            let container = matrix.containers.container_for(block_id);
-            for extent in &block.extents {
-                // Every extent is a whole number of records, as is
-                // `bytes_per_task`, so sub-chunking keeps records aligned.
-                let mut done = 0usize;
-                while done < extent.len as usize {
-                    let len = bytes_per_task.min(extent.len as usize - done);
-                    let offset = extent.offset + done as u64;
-                    ordered.push((
-                        container_index,
-                        offset,
-                        BlockedReadTask::File {
-                            file: &container.file,
-                            path: &container.path,
-                            offset,
-                            len,
-                        },
-                    ));
-                    done += len;
-                }
-            }
-            ordered.extend(
-                block
-                    .buffer
-                    .chunks(bytes_per_task)
-                    .map(|chunk| (usize::MAX, 0, BlockedReadTask::Memory(chunk))),
-            );
         }
-        // Rayon splits a task vector into contiguous ranges, so ordering by
-        // where the bytes live is what gives each worker a sequential sweep.
         // A block's own extents are already offset-ordered -- the container
-        // cursor only grows -- so this matters when several blocks of the
+        // cursor only grows -- so the sort matters when several blocks of the
         // column share one file, which is exactly the column axis.
-        ordered.sort_unstable_by_key(|(container, offset, _)| (*container, *offset));
+        ordered.sort_unstable_by_key(|task| task.key);
         let tasks = ordered
             .into_iter()
-            .map(|(_, _, task)| task)
+            .map(|task| task.source)
             .collect::<Vec<_>>();
         timings.tasks += setup_started.elapsed();
         let join_started = Instant::now();
@@ -3554,23 +3582,7 @@ impl SerialDiscontinuityContractor {
                         .map_init(
                             || vec![0u8; bytes_per_task],
                             |scratch, task| {
-                                let bytes = match task {
-                                    BlockedReadTask::File {
-                                        file,
-                                        path,
-                                        offset,
-                                        len,
-                                    } => {
-                                        file.read_exact_at(&mut scratch[..len], offset).map_err(
-                                            |source| SerialCollationError::Io {
-                                                path: path.to_path_buf(),
-                                                source,
-                                            },
-                                        )?;
-                                        &scratch[..len]
-                                    }
-                                    BlockedReadTask::Memory(bytes) => bytes,
-                                };
+                                let bytes = task.bytes(scratch)?;
                                 let mut absorbed = PartitionAbsorbOutput {
                                     edges: Vec::with_capacity(bytes.len() / record_len / 2),
                                     meta_vertices: Vec::new(),
@@ -4308,146 +4320,61 @@ impl SerialDiscontinuityExpander {
         CompactExpansionPathInfo::new(source.path_id, rank, exit_side, source.is_cycle())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn expand_non_diagonal_raw<const K: usize>(
+    /// Expands every edge of row `partition` that the path-info table can now
+    /// resolve, in one parallel pass over three kinds of block: the row's own
+    /// blocks, whose far vertices are inferred and appended to their
+    /// partitions' path-info buckets, and the original diagonal and φ
+    /// blocks, which only emit.
+    ///
+    /// Each task reads its own record-aligned piece of a block and expands it
+    /// at once, as contraction's column scan does, so no block is read whole
+    /// by one thread first; on a pangenome of 15 Gbp at k = 63 the φ block
+    /// alone averages about 180 MB a partition. Records are decoded in place,
+    /// never materialised as `DiscontinuityEdge<K>` blocks, which cost 2.46 s
+    /// against 0.17 s at k = 55 when the wide arm did. Nothing here writes
+    /// the table, so the three kinds share the pass.
+    ///
+    /// Returns what the partition yielded and the time spent planning its
+    /// reads.
+    fn expand_partition_edges<const K: usize>(
         matrix: &BlockedEdgeMatrix<K>,
         partition: usize,
-        map: &ExpansionPathInfoTable<K>,
-        vertex_path_info_dir: &Path,
-        edge_writers: &ConcurrentStitchedCoordWriters<'_>,
-        ranges: &[ExternalLocalUnitigRange],
-        range_index: &ExternalRangeIndex,
-        ranges_per_bucket: usize,
-        error_path: &Path,
+        context: &ExpansionEmitContext<'_, '_, K>,
         pool: &ThreadPool,
-    ) -> Result<ExpandedPartition<K>, SerialCollationError> {
-        // Expansion reads row `partition`, which under the default row axis is
-        // one whole container, so this is the phase that streams: a single
-        // front-to-back sweep, demultiplexed by extent. The tasks below carry
-        // their own `col`, so nothing needs a block's records to be contiguous
-        // and the sweep costs no reassembly.
-        let blocks = (partition + 1..matrix.partition_count())
-            .filter_map(|col| {
-                let block_id = matrix.block_index(partition, col);
-                let block = &matrix.blocks[block_id];
-                (block.edges != 0).then_some((col, block_id))
-            })
-            .collect::<Vec<_>>();
-        let pass_inputs = blocks
-            .iter()
-            .map(|(_, block_id)| (*block_id, matrix.blocks[*block_id].extents.as_slice()))
-            .collect::<Vec<_>>();
-        let pass = pool.install(|| matrix.containers.read_pass(&pass_inputs))?;
-        let mut tasks = Vec::new();
-        for (slot, bytes) in pass.extents() {
-            let (col, block_id) = blocks[slot];
-            let record_len = matrix.blocks[block_id].record_len;
-            if bytes.len() % record_len != 0 {
-                return Err(SerialCollationError::MalformedCoordBucket(
-                    matrix.containers.path_for(block_id),
-                ));
-            }
-            let bytes_per_task = (1024 * 1024 / record_len).max(1) * record_len;
-            for chunk in bytes.chunks(bytes_per_task) {
-                tasks.push((col, record_len, chunk));
+    ) -> Result<(ExpandedPartition<K>, Duration), SerialCollationError> {
+        let setup_started = Instant::now();
+        let mut ordered = Vec::new();
+        for col in partition + 1..matrix.partition_count() {
+            let block_id = matrix.block_index(partition, col);
+            if matrix.blocks[block_id].edges != 0 {
+                matrix.push_block_read_tasks(block_id, ExpansionBlock::Row(col), &mut ordered)?;
             }
         }
-        for (col, block_id) in blocks.iter().copied() {
-            let block = &matrix.blocks[block_id];
-            let bytes_per_task = (1024 * 1024 / block.record_len).max(1) * block.record_len;
-            for chunk in block.buffer.chunks(bytes_per_task) {
-                tasks.push((col, block.record_len, chunk));
+        for (block_id, kind) in [
+            (
+                matrix.block_index(partition, partition),
+                ExpansionBlock::Diagonal,
+            ),
+            (matrix.block_index(0, partition), ExpansionBlock::Phi),
+        ] {
+            if matrix.blocks[block_id].edges != 0 {
+                matrix.push_block_read_tasks(block_id, kind, &mut ordered)?;
             }
         }
+        ordered.sort_unstable_by_key(|task| task.key);
+        let setup_elapsed = setup_started.elapsed();
+        let bucket_count = context.edge_writers.writers.len();
         let outputs = pool.install(|| {
-            tasks
+            ordered
                 .into_par_iter()
                 .map_init(
-                    || {
-                        (
-                            Vec::<u8>::new(),
-                            (0..edge_writers.writers.len())
-                                .map(|_| Vec::<StitchedCoordRecord>::new())
-                                .collect::<Vec<_>>(),
-                            Vec::<usize>::new(),
-                        )
+                    || ExpansionScratch {
+                        read: vec![0u8; BLOCK_READ_TASK_BYTES],
+                        vertex_records: Vec::new(),
+                        path_records: (0..bucket_count).map(|_| Vec::new()).collect(),
+                        used_path_buckets: Vec::new(),
                     },
-                    |(vertex_records, path_records, used_path_buckets),
-                     (col, record_len, bytes)| {
-                        vertex_records.clear();
-                        debug_assert!(used_path_buckets.is_empty());
-                        let mut phantoms = Vec::new();
-                        let mut unresolved = 0u64;
-                        let mut inferred = 0u64;
-                        let mut emitted = 0u64;
-                        for encoded in bytes.chunks_exact(record_len) {
-                            let edge = decode_discontinuity_edge::<K>(encoded);
-                            let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
-                                (edge.first, edge.second)
-                            else {
-                                continue;
-                            };
-                            let Some(x_info) = map.get_compact(x.vertex) else {
-                                unresolved += 1;
-                                continue;
-                            };
-                            let y_info = Self::infer_compact(x_info, x.side, y.side, edge.weight);
-                            if y_info.rank() > 0 {
-                                append_encoded_compact_vertex_path_info::<K>(
-                                    vertex_records,
-                                    y.vertex,
-                                    y_info,
-                                );
-                                inferred += 1;
-                            }
-                            if edge.weight == 1 {
-                                let record = stitched_record_from_compact_edge_path_info(
-                                    &edge,
-                                    compact_edge_path_info(&edge, x_info, y_info),
-                                    error_path,
-                                )?;
-                                if let Some(phantom) = edge.phantom_unitig {
-                                    phantoms.push((record, phantom));
-                                } else {
-                                    let bucket_id = edge_path_info_bucket(
-                                        &edge,
-                                        ranges,
-                                        range_index,
-                                        ranges_per_bucket,
-                                    )
-                                    .ok_or_else(|| {
-                                        SerialCollationError::MalformedCoordBucket(
-                                            error_path.to_path_buf(),
-                                        )
-                                    })?;
-                                    let bucket = &mut path_records[bucket_id];
-                                    if bucket.is_empty() {
-                                        used_path_buckets.push(bucket_id);
-                                    }
-                                    bucket.push(record);
-                                }
-                                emitted += 1;
-                            }
-                        }
-                        if !vertex_records.is_empty() {
-                            let path = vertex_path_info_bucket_path(vertex_path_info_dir, col);
-                            let mut file = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&path)
-                                .map_err(|source| SerialCollationError::Io {
-                                    path: path.clone(),
-                                    source,
-                                })?;
-                            file.write_all(vertex_records)
-                                .map_err(|source| SerialCollationError::Io { path, source })?;
-                        }
-                        for bucket_id in used_path_buckets.drain(..) {
-                            edge_writers.write_path_records(bucket_id, &path_records[bucket_id])?;
-                            path_records[bucket_id].clear();
-                        }
-                        Ok::<_, SerialCollationError>((phantoms, unresolved, inferred, emitted))
-                    },
+                    |scratch, task| Self::expand_read_task(task, scratch, context),
                 )
                 .collect::<Result<Vec<_>, SerialCollationError>>()
         })?;
@@ -4460,6 +4387,167 @@ impl SerialDiscontinuityExpander {
             unresolved += local_unresolved;
             inferred += local_inferred;
             emitted += local_emitted;
+        }
+        Ok(((phantoms, unresolved, inferred, emitted), setup_elapsed))
+    }
+
+    /// Expands one read task of `expand_partition_edges`.
+    fn expand_read_task<const K: usize>(
+        task: KeyedReadTask<'_, ExpansionBlock>,
+        scratch: &mut ExpansionScratch,
+        context: &ExpansionEmitContext<'_, '_, K>,
+    ) -> Result<ExpandedPartition<K>, SerialCollationError> {
+        let ExpansionScratch {
+            read,
+            vertex_records,
+            path_records,
+            used_path_buckets,
+        } = scratch;
+        let bytes = task.source.bytes(read)?;
+        let map = context.map;
+        let error_path = context.error_path;
+        vertex_records.clear();
+        debug_assert!(used_path_buckets.is_empty());
+        let mut phantoms = Vec::new();
+        let mut unresolved = 0u64;
+        let mut inferred = 0u64;
+        let mut emitted = 0u64;
+        for encoded in bytes.chunks_exact(task.record_len) {
+            let edge = decode_discontinuity_edge::<K>(encoded);
+            let record = match task.tag {
+                ExpansionBlock::Row(_) => {
+                    let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
+                        (edge.first, edge.second)
+                    else {
+                        continue;
+                    };
+                    let Some(x_info) = map.get_compact(x.vertex) else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    let y_info = Self::infer_compact(x_info, x.side, y.side, edge.weight);
+                    if y_info.rank() > 0 {
+                        append_encoded_compact_vertex_path_info::<K>(
+                            vertex_records,
+                            y.vertex,
+                            y_info,
+                        );
+                        inferred += 1;
+                    }
+                    if edge.weight != 1 {
+                        continue;
+                    }
+                    stitched_record_from_compact_edge_path_info(
+                        &edge,
+                        compact_edge_path_info(&edge, x_info, y_info),
+                        error_path,
+                    )?
+                }
+                ExpansionBlock::Diagonal => {
+                    if edge.weight != 1 {
+                        continue;
+                    }
+                    let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
+                        (edge.first, edge.second)
+                    else {
+                        continue;
+                    };
+                    if K <= 31 {
+                        let Some(x_info) = map.get_compact(x.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        let y_info = Self::infer_compact(x_info, x.side, y.side, edge.weight);
+                        stitched_record_from_compact_edge_path_info(
+                            &edge,
+                            compact_edge_path_info(&edge, x_info, y_info),
+                            error_path,
+                        )?
+                    } else {
+                        let Some(x_info) = map.get(x.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        let y_info = Self::infer(x_info, x.side, y.side, edge.weight);
+                        stitched_record_from_edge_path_info(
+                            &edge,
+                            edge_path_info(&edge, x_info, y_info),
+                            error_path,
+                        )?
+                    }
+                }
+                ExpansionBlock::Phi => {
+                    if edge.weight != 1 {
+                        continue;
+                    }
+                    let (MatrixEndpoint::Phi, MatrixEndpoint::Vertex(v)) =
+                        (edge.first, edge.second)
+                    else {
+                        continue;
+                    };
+                    if K <= 31 {
+                        let Some(v_info) = map.get_compact(v.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        stitched_record_from_compact_edge_path_info(
+                            &edge,
+                            compact_phi_edge_path_info(&edge, v_info),
+                            error_path,
+                        )?
+                    } else {
+                        let Some(v_info) = map.get(v.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        stitched_record_from_edge_path_info(
+                            &edge,
+                            phi_edge_path_info(&edge, v_info),
+                            error_path,
+                        )?
+                    }
+                }
+            };
+            emitted += 1;
+            if let Some(phantom) = edge.phantom_unitig {
+                phantoms.push((record, phantom));
+            } else {
+                let bucket_id = edge_path_info_bucket(
+                    &edge,
+                    context.ranges,
+                    context.range_index,
+                    context.ranges_per_bucket,
+                )
+                .ok_or_else(|| {
+                    SerialCollationError::MalformedCoordBucket(error_path.to_path_buf())
+                })?;
+                let bucket = &mut path_records[bucket_id];
+                if bucket.is_empty() {
+                    used_path_buckets.push(bucket_id);
+                }
+                bucket.push(record);
+            }
+        }
+        if let ExpansionBlock::Row(col) = task.tag
+            && !vertex_records.is_empty()
+        {
+            let path = vertex_path_info_bucket_path(context.vertex_path_info_dir, col);
+            let mut file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .map_err(|source| SerialCollationError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+            file.write_all(vertex_records)
+                .map_err(|source| SerialCollationError::Io { path, source })?;
+        }
+        for bucket_id in used_path_buckets.drain(..) {
+            context
+                .edge_writers
+                .write_path_records(bucket_id, &path_records[bucket_id])?;
+            path_records[bucket_id].clear();
         }
         Ok((phantoms, unresolved, inferred, emitted))
     }
@@ -4535,29 +4623,28 @@ impl SerialDiscontinuityExpander {
             map.capacity(),
             map.slot_size(),
         );
-        let mut row_load_elapsed = Duration::default();
+        let mut read_planning_elapsed = Duration::default();
         let mut path_info_load_elapsed = Duration::default();
         let mut path_info_read_elapsed = Duration::default();
         let mut path_info_insert_elapsed = Duration::default();
         let mut path_info_clear_elapsed = Duration::default();
         let mut compressed_diagonal_elapsed = Duration::default();
-        let mut non_diagonal_elapsed = Duration::default();
-        let mut original_edge_elapsed = Duration::default();
+        let mut edge_pass_elapsed = Duration::default();
+        let context = ExpansionEmitContext {
+            map: &map,
+            vertex_path_info_dir: &vertex_path_info_dir,
+            edge_writers: &edge_writers,
+            ranges,
+            range_index: &range_index,
+            ranges_per_bucket,
+            error_path,
+        };
         let expansion_work_started = Instant::now();
 
         // Indexes several per-partition arrays and drives the matrix by
         // partition id, so the counter is the subject here, not an iterator.
         #[allow(clippy::needless_range_loop)]
         for partition in 1..partition_count {
-            let row_load_started = Instant::now();
-            // Only the diagonal block is materialized. The rest of the row is
-            // streamed and decoded in place by `expand_non_diagonal_raw`,
-            // which is what keeps this phase from paying for a whole row of
-            // `DiscontinuityEdge<K>` -- 2.46 s against 0.17 s at k = 55 when
-            // the wide arm materialized instead.
-            let diagonal_block = matrix.read_flushed_block(partition, partition)?;
-            row_load_elapsed += row_load_started.elapsed();
-            let diagonal_block = &diagonal_block;
             let phase_started = Instant::now();
             map.clear();
             path_info_clear_elapsed += phase_started.elapsed();
@@ -4612,230 +4699,23 @@ impl SerialDiscontinuityExpander {
             compressed_diagonal_elapsed += phase_started.elapsed();
 
             let phase_started = Instant::now();
-            let (local_phantoms, local_unresolved, local_inferred, local_edge_infos) =
-                Self::expand_non_diagonal_raw(
-                    matrix,
-                    partition,
-                    &map,
-                    &vertex_path_info_dir,
-                    &edge_writers,
-                    ranges,
-                    &range_index,
-                    ranges_per_bucket,
-                    error_path,
-                    &expansion_pool,
-                )?;
+            let ((local_phantoms, local_unresolved, local_inferred, local_edge_infos), planning) =
+                Self::expand_partition_edges(matrix, partition, &context, &expansion_pool)?;
+            read_planning_elapsed += planning;
             phantom_records.extend(local_phantoms);
             unresolved_edges += local_unresolved;
             inferred_vertices += local_inferred;
             edge_path_infos += local_edge_infos;
-            non_diagonal_elapsed += phase_started.elapsed();
-
-            let phase_started = Instant::now();
-            let diagonal_records_per_chunk =
-                (1024 * 1024 / std::mem::size_of::<DiscontinuityEdge<K>>()).max(1);
-            let diagonal_outputs = expansion_pool.install(|| {
-                diagonal_block
-                    .par_chunks(diagonal_records_per_chunk)
-                    .map(|edges| {
-                        let mut records = (0..bucket_count)
-                            .map(|_| None::<Vec<StitchedCoordRecord>>)
-                            .collect::<Vec<_>>();
-                        let mut used_buckets = Vec::new();
-                        let mut phantoms = Vec::new();
-                        let mut local_unresolved = 0u64;
-                        let mut local_emitted = 0u64;
-                        for edge in edges {
-                            if edge.weight != 1 {
-                                continue;
-                            }
-                            let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
-                                (edge.first, edge.second)
-                            else {
-                                continue;
-                            };
-                            let record = if K <= 31 {
-                                let Some(x_info) = map.get_compact(x.vertex) else {
-                                    local_unresolved += 1;
-                                    continue;
-                                };
-                                let y_info =
-                                    Self::infer_compact(x_info, x.side, y.side, edge.weight);
-                                stitched_record_from_compact_edge_path_info(
-                                    edge,
-                                    compact_edge_path_info(edge, x_info, y_info),
-                                    error_path,
-                                )?
-                            } else {
-                                let Some(x_info) = map.get(x.vertex) else {
-                                    local_unresolved += 1;
-                                    continue;
-                                };
-                                let y_info = Self::infer(x_info, x.side, y.side, edge.weight);
-                                stitched_record_from_edge_path_info(
-                                    edge,
-                                    edge_path_info(edge, x_info, y_info),
-                                    error_path,
-                                )?
-                            };
-                            if let Some(phantom) = edge.phantom_unitig {
-                                phantoms.push((record, phantom));
-                            } else {
-                                let bucket_id = edge_path_info_bucket(
-                                    edge,
-                                    ranges,
-                                    &range_index,
-                                    ranges_per_bucket,
-                                )
-                                .ok_or_else(|| {
-                                    SerialCollationError::MalformedCoordBucket(
-                                        error_path.to_path_buf(),
-                                    )
-                                })?;
-                                let bucket = &mut records[bucket_id];
-                                if bucket.is_none() {
-                                    *bucket = Some(Vec::new());
-                                    used_buckets.push(bucket_id);
-                                }
-                                bucket
-                                    .as_mut()
-                                    .expect("edge bucket was just initialized")
-                                    .push(record);
-                            }
-                            local_emitted += 1;
-                        }
-                        for bucket_id in used_buckets {
-                            edge_writers.write_path_records(
-                                bucket_id,
-                                records[bucket_id]
-                                    .as_deref()
-                                    .expect("used edge bucket is initialized"),
-                            )?;
-                        }
-                        Ok::<_, SerialCollationError>((phantoms, local_unresolved, local_emitted))
-                    })
-                    .collect::<Result<Vec<_>, SerialCollationError>>()
-            })?;
-            for (phantoms, local_unresolved, local_emitted) in diagonal_outputs {
-                phantom_records.extend(phantoms);
-                unresolved_edges += local_unresolved;
-                edge_path_infos += local_emitted;
-            }
-
-            let phi_index = matrix.block_index(0, partition);
-            let phi_block = &matrix.blocks[phi_index];
-            if phi_block.edges != 0 {
-                let bytes = matrix
-                    .containers
-                    .read_block(phi_index, &phi_block.extents)?;
-                if bytes.len() + phi_block.buffer.len() != phi_block.edges * phi_block.record_len {
-                    return Err(SerialCollationError::MalformedCoordBucket(
-                        matrix.containers.path_for(phi_index),
-                    ));
-                }
-                let records_per_chunk = (1024 * 1024 / phi_block.record_len).max(1);
-                let bytes_per_chunk = records_per_chunk * phi_block.record_len;
-                let phi_outputs = expansion_pool.install(|| {
-                    bytes
-                        .par_chunks(bytes_per_chunk)
-                        .chain(phi_block.buffer.par_chunks(bytes_per_chunk))
-                        .map(|chunk| {
-                            let mut records = (0..bucket_count)
-                                .map(|_| None::<Vec<StitchedCoordRecord>>)
-                                .collect::<Vec<_>>();
-                            let mut used_buckets = Vec::new();
-                            let mut phantoms = Vec::new();
-                            let mut local_unresolved = 0u64;
-                            let mut local_emitted = 0u64;
-                            for encoded in chunk.chunks_exact(phi_block.record_len) {
-                                let edge = decode_discontinuity_edge::<K>(encoded);
-                                if edge.weight != 1 {
-                                    continue;
-                                }
-                                let (MatrixEndpoint::Phi, MatrixEndpoint::Vertex(v)) =
-                                    (edge.first, edge.second)
-                                else {
-                                    continue;
-                                };
-                                let record = if K <= 31 {
-                                    let Some(v_info) = map.get_compact(v.vertex) else {
-                                        local_unresolved += 1;
-                                        continue;
-                                    };
-                                    stitched_record_from_compact_edge_path_info(
-                                        &edge,
-                                        compact_phi_edge_path_info(&edge, v_info),
-                                        error_path,
-                                    )?
-                                } else {
-                                    let Some(v_info) = map.get(v.vertex) else {
-                                        local_unresolved += 1;
-                                        continue;
-                                    };
-                                    stitched_record_from_edge_path_info(
-                                        &edge,
-                                        phi_edge_path_info(&edge, v_info),
-                                        error_path,
-                                    )?
-                                };
-                                if let Some(phantom) = edge.phantom_unitig {
-                                    phantoms.push((record, phantom));
-                                } else {
-                                    let bucket_id = edge_path_info_bucket(
-                                        &edge,
-                                        ranges,
-                                        &range_index,
-                                        ranges_per_bucket,
-                                    )
-                                    .ok_or_else(|| {
-                                        SerialCollationError::MalformedCoordBucket(
-                                            error_path.to_path_buf(),
-                                        )
-                                    })?;
-                                    let bucket = &mut records[bucket_id];
-                                    if bucket.is_none() {
-                                        *bucket = Some(Vec::new());
-                                        used_buckets.push(bucket_id);
-                                    }
-                                    bucket
-                                        .as_mut()
-                                        .expect("edge bucket was just initialized")
-                                        .push(record);
-                                }
-                                local_emitted += 1;
-                            }
-                            for bucket_id in used_buckets {
-                                edge_writers.write_path_records(
-                                    bucket_id,
-                                    records[bucket_id]
-                                        .as_deref()
-                                        .expect("used edge bucket is initialized"),
-                                )?;
-                            }
-                            Ok::<_, SerialCollationError>((
-                                phantoms,
-                                local_unresolved,
-                                local_emitted,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, SerialCollationError>>()
-                })?;
-                for (phantoms, local_unresolved, local_emitted) in phi_outputs {
-                    phantom_records.extend(phantoms);
-                    unresolved_edges += local_unresolved;
-                    edge_path_infos += local_emitted;
-                }
-            }
-            original_edge_elapsed += phase_started.elapsed();
+            edge_pass_elapsed += phase_started.elapsed();
         }
 
         drop(vertex_writers);
         eprintln!(
-            "cuttlefish: blocked expansion detail: row load/decode {:.3}s, propagation/emission {:.3}s",
-            row_load_elapsed.as_secs_f64(),
+            "cuttlefish: blocked expansion detail: read planning {:.3}s, propagation/emission {:.3}s",
+            read_planning_elapsed.as_secs_f64(),
             expansion_work_started
                 .elapsed()
-                .saturating_sub(row_load_elapsed)
+                .saturating_sub(read_planning_elapsed)
                 .as_secs_f64()
         );
         eprintln!(
@@ -4845,11 +4725,10 @@ impl SerialDiscontinuityExpander {
             path_info_insert_elapsed.as_secs_f64(),
         );
         eprintln!(
-            "cuttlefish: blocked expansion phases: path-info load {:.3}s, compressed diagonal {:.3}s, non-diagonal {:.3}s, original diagonal/phi {:.3}s",
+            "cuttlefish: blocked expansion phases: path-info load {:.3}s, compressed diagonal {:.3}s, row, diagonal and phi edges {:.3}s",
             path_info_load_elapsed.as_secs_f64(),
             compressed_diagonal_elapsed.as_secs_f64(),
-            non_diagonal_elapsed.as_secs_f64(),
-            original_edge_elapsed.as_secs_f64(),
+            edge_pass_elapsed.as_secs_f64(),
         );
         let mut record_manifest = edge_writers.finish(&expansion_pool)?;
         record_manifest.sort_by(|left, right| {
@@ -16005,36 +15884,43 @@ mod local_edge_writer_tests {
         assert_eq!(read_back.len(), expected.len());
         assert!(read_back == expected, "edges differ after the round trip");
 
-        // Each of the φ row's files took its own column group's edges, and a
-        // pass over the whole row, which plans each file on its own, reads
-        // them all back.
-        let phi_blocks = (1..partition_count)
-            .map(|col| (col, matrix.blocks[col].extents.as_slice()))
-            .collect::<Vec<_>>();
-        let mut phi_files_used = phi_blocks
-            .iter()
-            .filter(|(_, extents)| !extents.is_empty())
-            .map(|(block, _)| matrix.containers.container_index(*block))
+        // Each of the φ row's files took its own column group's edges, and
+        // read tasks planned over the whole row, sorted by where their bytes
+        // lie, read them all back, unflushed buffers included.
+        let mut phi_files_used = (1..partition_count)
+            .filter(|&col| !matrix.blocks[col].extents.is_empty())
+            .map(|col| matrix.containers.container_index(col))
             .collect::<Vec<_>>();
         phi_files_used.sort_unstable();
         phi_files_used.dedup();
         assert_eq!(phi_files_used.len(), phi_files);
-        let pass = matrix.containers.read_pass(&phi_blocks).unwrap();
-        let phi_blocks = &phi_blocks;
-        let mut phi_read = pass
-            .extents()
-            .flat_map(|(slot, bytes)| {
-                bytes.chunks_exact(record_len).map(move |encoded| {
-                    (phi_blocks[slot].0, decode_discontinuity_edge::<31>(encoded))
-                })
-            })
-            .chain((1..partition_count).flat_map(|col| {
-                matrix.blocks[col]
-                    .buffer
-                    .chunks_exact(record_len)
-                    .map(move |encoded| (col, decode_discontinuity_edge::<31>(encoded)))
-            }))
-            .collect::<Vec<_>>();
+        let mut tasks = Vec::new();
+        for col in 1..partition_count {
+            matrix.push_block_read_tasks(col, col, &mut tasks).unwrap();
+        }
+        tasks.sort_unstable_by_key(|task| task.key);
+        let mut scratch = vec![0u8; BLOCK_READ_TASK_BYTES];
+        let mut phi_read = Vec::new();
+        let mut previous_end = None;
+        for task in &tasks {
+            if let BlockedReadTask::File { offset, len, .. } = task.source {
+                assert!(len <= BLOCK_READ_TASK_BYTES && len.is_multiple_of(record_len));
+                // Sorted tasks of one file never overlap: extents are disjoint
+                // reservations, and a task never crosses its extent.
+                if let Some((container, end)) = previous_end
+                    && container == task.key.0
+                {
+                    assert!(offset >= end, "read tasks overlap in file {container}");
+                }
+                previous_end = Some((task.key.0, offset + len as u64));
+            }
+            let bytes = task.source.bytes(&mut scratch).unwrap();
+            phi_read.extend(
+                bytes
+                    .chunks_exact(task.record_len)
+                    .map(|encoded| (task.tag, decode_discontinuity_edge::<31>(encoded))),
+            );
+        }
         phi_read.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
         assert!(
             phi_read
@@ -16043,7 +15929,7 @@ mod local_edge_writer_tests {
                     .filter(|(block, _)| *block < partition_count)
                     .cloned()
                     .collect::<Vec<_>>(),
-            "the φ row differs when read as a pass"
+            "the φ row differs when read by tasks"
         );
         assert_eq!(matrix.stats.edges, expected.len() as u64);
         assert_eq!(

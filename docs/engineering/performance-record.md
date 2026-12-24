@@ -3764,8 +3764,7 @@ summed over the workers:
 So at 192 threads the workers queued on the φ row's locks: a worker held a φ
 block's lock through its write, and the write waited for the file. Taking the
 writes out of the locks stops one slow write from holding up the other
-workers, but not the file's own rate, which on this host still bounds the
-phase at 192 threads (see the measurements below).
+workers.
 
 ### What changed
 
@@ -3837,8 +3836,9 @@ is in worker-seconds.
   21.8 and 39.6 s: 26% on average. The workers waited 3,777–6,268 s in all
   for an empty buffer, against 10,961–13,459 worker-seconds of develop's
   edge emission, and the queue peaked at 576 buffers: all 392 in flight,
-  and the full buffers of 184 waiting workers. The phase used 8% more CPU. At 64 threads the filesystem
-  varied more than the builds did: develop's rounds took 68–103 s.
+  and the full buffers of 184 waiting workers. The phase used 8% more CPU.
+  At 64 threads the filesystem varied more than the builds did: develop's
+  rounds took 68–103 s.
 - Lock-profiled at 192 threads on NVMe, one run each, a version with the
   same locking held the block locks for 82.2 s in all, against develop's
   93.8 s, and waited on them for 290.1 s, against 341.9 s. On this storage
@@ -3859,8 +3859,10 @@ on ext4 on an SSD, three rounds each:
 - At 192 threads the time moved rather than shrank: the workers waited
   1,374–1,600 s in all for an empty buffer, about the 1,299 s develop's
   workers waited for the φ row's locks in the profile above, and the eight
-  writers were busy for three quarters of the phase. On this storage, the rate at which the φ row's one file
-  takes writes bounds the phase at 192 threads.
+  writers were busy for three quarters of the phase. The φ row's one file
+  was not what held the phase back, though: spreading the row over several
+  files later cut those waits to a seventh, and the phase took as long (see
+  the next section).
 
 Full builds at 64 threads, on the shared 192-thread host, gave the same graph
 as develop, uncolored from the FASTA and colored from the same input split
@@ -3871,10 +3873,9 @@ same 34,512,347 distinct color sets.
 ### Left as it was
 
 - **The φ row's one file.** Writes into it still serialize in the kernel,
-  and on the 192-thread host that bounds the phase at 192 threads. Splitting
-  the row across several files would let them run in parallel, but the
-  readers expect one container per row. (Since split, which showed that the
-  file did not bound the phase there: see the next section.)
+  and on NFS at 192 threads the writers fell behind. Splitting the row
+  across several files would let them run in parallel. (Since split: see
+  the next section.)
 - **Lock waits beyond one thread per core.** With 192 threads on 128 cores,
   copying under the block locks still waits 290 s in all, as lock holders are
   descheduled. Several buffers for each φ block, chosen by worker, would

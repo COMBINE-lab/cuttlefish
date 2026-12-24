@@ -71,9 +71,9 @@
   as long as before. On a 4-socket host's SSD at 192 threads it also takes as
   long as before. The phase log reports what the writers wrote and how long
   the workers waited for them. Edges are also grouped by block with a
-  counting sort instead of a sort of 88-byte records. Full builds
-  give the same 185,222,150 unitigs, and colored builds the same color sets.
-  Details are in
+  counting sort instead of a sort of 88-byte records. Full builds give the
+  same 185,222,150 unitigs, and colored builds the same color sets. Details
+  are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - The edge matrix's φ row is spread over eight files
   ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)). The row holds
@@ -85,11 +85,11 @@
   took 100–112 s, against 164–221 s with the row in one file, in interleaved
   runs on a day the filesystem was slower than for the measurement above. On
   local NVMe it takes as long as before. On a 4-socket host's SSD it took 2%
-  less time at 64 threads, and as long as before at 192, where the workers no
-  longer waited for the writers: the φ row's file was not what bound the phase
-  there. The matrix opens seven more files, and keeps the row in one file when
-  file descriptors run short. Full builds give the same 185,222,150 unitigs,
-  and colored builds the same color sets. Details are in
+  less time at 64 threads, and as long as before at 192, where the workers'
+  waits for the writers fell to a seventh: the φ row's file was not what bound
+  the phase there. The matrix opens seven more files, and keeps the row in one
+  file when file descriptors run short. Full builds give the same 185,222,150
+  unitigs, and colored builds the same color sets. Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++

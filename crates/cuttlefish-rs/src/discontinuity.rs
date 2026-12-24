@@ -2224,7 +2224,8 @@ struct BlockedContractTimings {
     /// Serial per-partition setup: stat'ing every column block and building the
     /// read-task list.
     tasks: Duration,
-    /// Serial concatenation of each scan task's meta-vertex output.
+    /// Collecting the scan tasks' outputs: their meta-vertex segments are
+    /// moved, not copied.
     gather: Duration,
     finish: Duration,
 }
@@ -2766,6 +2767,25 @@ struct PartitionColumnScanOutput<const K: usize> {
     edges: Vec<DiscontinuityEdge<K>>,
     meta_vertices: Vec<SerialMetaVertex<K>>,
     input_non_diagonal_edges: u64,
+}
+
+/// The blocked contraction's column scan, gathered from its tasks.
+struct BlockedColumnScan<const K: usize> {
+    /// Each task's meta-vertices, in task order.
+    meta_segments: Vec<Vec<SerialMetaVertex<K>>>,
+    input_non_diagonal_edges: u64,
+}
+
+/// One column of the blocked contraction, as `finish_atomic_partition`
+/// leaves it.
+struct BlockedPartitionContraction<const K: usize> {
+    edges: Vec<DiscontinuityEdge<K>>,
+    expansion_edges: Vec<DiscontinuityEdge<K>>,
+    compressed_diagonal_edges: Vec<DiscontinuityEdge<K>>,
+    /// The column's meta-vertices as segments, in the order their dense path
+    /// ids follow.
+    meta_segments: Vec<Vec<SerialMetaVertex<K>>>,
+    stats: PartitionContractionStats,
 }
 
 impl SerialDiscontinuityContractor {
@@ -3423,7 +3443,7 @@ impl SerialDiscontinuityContractor {
         diagonal_ends: &mut FastHashMap<Kmer<K>, DiagonalOtherEnd<K>>,
         pool: &ThreadPool,
         timings: &mut BlockedContractTimings,
-    ) -> Result<(PartitionContraction<K>, u64), SerialCollationError> {
+    ) -> Result<(BlockedPartitionContraction<K>, u64), SerialCollationError> {
         let phase = Instant::now();
         Self::flush_blocked_column(matrix, appenders, partition, pool)?;
         timings.flush += phase.elapsed();
@@ -3583,28 +3603,28 @@ impl SerialDiscontinuityContractor {
         timings.scan += scan_elapsed;
         timings.diagonal += diagonal_read_elapsed + diagonal_elapsed;
         let gather_started = Instant::now();
-        // A partition contributes on the order of a million meta-vertices, so
-        // growing the joined vector by doubling copies gigabytes over the run.
-        let mut meta_vertices =
-            Vec::with_capacity(outputs.iter().map(|(meta, _, _)| meta.len()).sum());
+        // Each task's meta-vertices stay in the task's own vector. Written in
+        // task order, the segments get the same dense path ids a single
+        // concatenated vector would, without a partition's worth of copying.
+        let mut meta_segments = Vec::with_capacity(outputs.len());
         let mut input_non_diagonal_edges = 0;
         let mut pre_reinserted_edges = 0u64;
         for (local_meta, local_input, local_emitted) in outputs {
-            meta_vertices.extend(local_meta);
+            if !local_meta.is_empty() {
+                meta_segments.push(local_meta);
+            }
             input_non_diagonal_edges += local_input;
             pre_reinserted_edges += local_emitted;
         }
-        let scan = PartitionColumnScanOutput {
-            edges: Vec::new(),
-            meta_vertices,
+        let scan = BlockedColumnScan {
+            meta_segments,
             input_non_diagonal_edges,
         };
         timings.gather += gather_started.elapsed();
         let phase = Instant::now();
-        let contracted =
+        let mut contracted =
             Self::finish_atomic_partition(partition, threads, table, pool, diagonal, scan);
         timings.finish += phase.elapsed();
-        let mut contracted = contracted;
         contracted.stats.output_edges += pre_reinserted_edges;
         Ok((contracted, pre_reinserted_edges))
     }
@@ -3654,12 +3674,16 @@ impl SerialDiscontinuityContractor {
         table: &PartitionTable<K>,
         pool: &ThreadPool,
         diagonal: DiagonalCompression<K>,
-        scan: PartitionColumnScanOutput<K>,
-    ) -> PartitionContraction<K> {
-        let mut edges = scan.edges;
+        scan: BlockedColumnScan<K>,
+    ) -> BlockedPartitionContraction<K> {
+        let mut edges = Vec::new();
         let mut expansion_edges = Vec::new();
-        let mut meta_vertices = scan.meta_vertices;
-        meta_vertices.extend(diagonal.meta_vertices);
+        // The diagonal's and the sweep's meta-vertices follow the scan's as
+        // segments of their own, in the order one vector would have held them.
+        let mut meta_segments = scan.meta_segments;
+        if !diagonal.meta_vertices.is_empty() {
+            meta_segments.push(diagonal.meta_vertices);
+        }
         let mut phantom_edges = 0u64;
 
         let diagonal_chunk = diagonal.edges.len().div_ceil(threads.max(1)).max(1);
@@ -3734,7 +3758,9 @@ impl SerialDiscontinuityContractor {
         for (local_edges, local_expansion, local_meta, local_phantoms) in diagonal_outputs {
             edges.extend(local_edges);
             expansion_edges.extend(local_expansion);
-            meta_vertices.extend(local_meta);
+            if !local_meta.is_empty() {
+                meta_segments.push(local_meta);
+            }
             phantom_edges += local_phantoms;
         }
 
@@ -3780,23 +3806,25 @@ impl SerialDiscontinuityContractor {
         for (local_edges, local_expansion, local_meta, local_phantoms) in phantom_outputs {
             edges.extend(local_edges);
             expansion_edges.extend(local_expansion);
-            meta_vertices.extend(local_meta);
+            if !local_meta.is_empty() {
+                meta_segments.push(local_meta);
+            }
             phantom_edges += local_phantoms;
         }
-        PartitionContraction {
-            partition,
+        let meta_vertices = meta_segments.iter().map(Vec::len).sum::<usize>();
+        BlockedPartitionContraction {
             compressed_diagonal_edges: diagonal.expansion_edges,
             expansion_edges,
             stats: PartitionContractionStats {
                 input_non_diagonal_edges: scan.input_non_diagonal_edges,
                 compressed_diagonal_edges: diagonal.stats.compressed_edges,
                 output_edges: edges.len() as u64,
-                meta_vertices: meta_vertices.len() as u64,
+                meta_vertices: meta_vertices as u64,
                 phantom_edges,
                 isolated_cordless_cycles: diagonal.stats.isolated_cordless_cycles,
             },
             edges,
-            meta_vertices,
+            meta_segments,
         }
     }
 
@@ -3840,6 +3868,7 @@ impl SerialDiscontinuityContractor {
             path: meta_vertex_dir.clone(),
             source,
         })?;
+        let mut meta_writer = MetaVertexBucketWriter::<K>::spawn(&meta_vertex_dir)?;
         let mut meta_vertex_count = 0u64;
         let mut meta_vertices_per_partition = vec![0usize; partition_count];
         let mut diagonal_ends =
@@ -3931,16 +3960,15 @@ impl SerialDiscontinuityContractor {
             stats.reinserted_edges += reinserted;
             reinsert_elapsed += phase_started.elapsed();
             let meta_write_started = Instant::now();
-            write_meta_vertex_bucket_parallel(
-                &meta_vertex_dir,
-                partition,
-                &contracted.meta_vertices,
-                meta_vertex_count,
-                &contraction_pool,
-            )?;
+            let partition_meta_vertices = contracted.stats.meta_vertices;
+            meta_writer.submit(MetaVertexBucketJob {
+                bucket_id: partition,
+                path_id_base: meta_vertex_count,
+                segments: contracted.meta_segments,
+            })?;
             meta_write_elapsed += meta_write_started.elapsed();
-            meta_vertex_count += contracted.meta_vertices.len() as u64;
-            meta_vertices_per_partition[partition] += contracted.meta_vertices.len();
+            meta_vertex_count += partition_meta_vertices;
+            meta_vertices_per_partition[partition] += partition_meta_vertices as usize;
             for row in &mut column.blocks[..=partition] {
                 row[partition].clear();
             }
@@ -3960,12 +3988,17 @@ impl SerialDiscontinuityContractor {
         }
         working.flush_all_with_threads(threads)?;
         let block_flush_elapsed = flush_started.elapsed();
+        // Expansion reads the meta-vertex buckets, so the writer must be done.
+        let meta_wait_started = Instant::now();
+        let meta_writer_busy = meta_writer.finish()?;
+        meta_write_elapsed += meta_wait_started.elapsed();
         eprintln!(
-            "cuttlefish: blocked contraction detail: setup {:.3}s, partition contraction {:.3}s, reinsertion {:.3}s, meta write {:.3}s, block flush {:.3}s",
+            "cuttlefish: blocked contraction detail: setup {:.3}s, partition contraction {:.3}s, reinsertion {:.3}s, meta write {:.3}s (writer thread busy {:.3}s), block flush {:.3}s",
             setup_elapsed.as_secs_f64(),
             partition_contract_elapsed.as_secs_f64(),
             reinsert_elapsed.as_secs_f64(),
             meta_write_elapsed.as_secs_f64(),
+            meta_writer_busy.as_secs_f64(),
             block_flush_elapsed.as_secs_f64(),
         );
         {
@@ -4826,7 +4859,7 @@ impl SerialDiscontinuityExpander {
         let mut unresolved_edges = 0u64;
 
         for (index, meta) in contraction.meta_vertices.iter().enumerate() {
-            // Same dense-id substitution as `write_meta_vertex_bucket_parallel`:
+            // Same dense-id substitution as `write_meta_vertex_bucket`:
             // wide path ids must survive the u64 stitched-coordinate field.
             let path_id = if K <= 31 {
                 meta.vertex
@@ -7242,70 +7275,153 @@ fn encoded_vertex_path_info_record<const K: usize>(record: &VertexPathInfo<K>) -
     bytes
 }
 
-/// Writes one partition's meta-vertices as vertex path-info records.
+/// Writes one partition's meta-vertices as vertex path-info records, from
+/// the segments contraction collected them in.
 ///
 /// A path's identifier must survive the `u64` field of the stitched
 /// coordinate records downstream. The meta-vertex k-mer itself only fits for
 /// K <= 31, so the wide arms replace it with a dense id: `path_id_base` is
 /// the count of meta-vertices written by preceding partitions, and each
-/// record adds its position, giving every path a unique small integer. Path
-/// ids are only ever compared, sorted, and hashed, never decoded back into a
-/// vertex, so the substitution is invisible downstream.
-fn write_meta_vertex_bucket_parallel<const K: usize>(
+/// record adds its position across the segments, giving every path a unique
+/// small integer. Path ids are only ever compared, sorted, and hashed, never
+/// decoded back into a vertex, so the substitution is invisible downstream.
+fn write_meta_vertex_bucket<const K: usize>(
     dir: &Path,
     bucket_id: usize,
-    records: &[SerialMetaVertex<K>],
+    segments: &[Vec<SerialMetaVertex<K>>],
     path_id_base: u64,
-    pool: &ThreadPool,
 ) -> Result<(), SerialCollationError> {
-    if records.is_empty() {
+    if segments.iter().all(Vec::is_empty) {
         return Ok(());
     }
     let path = vertex_path_info_bucket_path(dir, bucket_id);
-    let file = File::create(&path).map_err(|source| SerialCollationError::Io {
+    let io_error = |source| SerialCollationError::Io {
         path: path.clone(),
         source,
-    })?;
+    };
+    let file = File::create(&path).map_err(io_error)?;
     let record_len = vertex_path_info_record_len::<K>();
-    file.set_len((records.len() * record_len) as u64)
-        .map_err(|source| SerialCollationError::Io {
-            path: path.clone(),
-            source,
-        })?;
-    let records_per_chunk = (1024 * 1024 / record_len).max(1);
-    pool.install(|| {
-        records
-            .par_chunks(records_per_chunk)
-            .enumerate()
-            .try_for_each(|(chunk_id, chunk)| {
-                let mut encoded = Vec::with_capacity(chunk.len() * record_len);
-                for (offset, meta) in chunk.iter().enumerate() {
-                    let path_id = if K <= 31 {
-                        meta.vertex
-                    } else {
-                        let index = chunk_id * records_per_chunk + offset;
-                        Kmer::from_bits(u128::from(path_id_base) + index as u128)
-                    };
-                    let record = VertexPathInfo {
-                        vertex: meta.vertex,
-                        info: PathInfo {
-                            path_id,
-                            rank: meta.weight,
-                            exit_side: meta.entry_side,
-                            is_cycle: meta.is_cycle,
-                        },
-                    };
-                    encoded
-                        .extend_from_slice(&encoded_vertex_path_info_record(&record)[..record_len]);
+    let mut writer = BufWriter::with_capacity(VERTEX_PATH_INFO_WRITE_BUFFER, file);
+    for (index, meta) in segments.iter().flatten().enumerate() {
+        let path_id = if K <= 31 {
+            meta.vertex
+        } else {
+            Kmer::from_bits(u128::from(path_id_base) + index as u128)
+        };
+        let record = VertexPathInfo {
+            vertex: meta.vertex,
+            info: PathInfo {
+                path_id,
+                rank: meta.weight,
+                exit_side: meta.entry_side,
+                is_cycle: meta.is_cycle,
+            },
+        };
+        writer
+            .write_all(&encoded_vertex_path_info_record(&record)[..record_len])
+            .map_err(io_error)?;
+    }
+    writer.flush().map_err(io_error)
+}
+
+/// One partition's meta-vertices for the background writer.
+struct MetaVertexBucketJob<const K: usize> {
+    bucket_id: usize,
+    path_id_base: u64,
+    /// The column's segments, in the order their dense path ids follow.
+    segments: Vec<Vec<SerialMetaVertex<K>>>,
+}
+
+/// Buckets queued for the meta-vertex writer before contraction waits for
+/// it. Room to fall a column behind and catch up, while at most this many
+/// partitions' meta-vertices wait in memory.
+const META_VERTEX_WRITE_QUEUE: usize = 2;
+
+/// Writes the blocked contraction's meta-vertex buckets on a thread of its
+/// own, so the next column does not wait for them.
+///
+/// One thread, because a bucket is one file and buffered writes to one file
+/// serialize on its inode lock anyway. Nothing reads a bucket until
+/// expansion, and contraction joins the thread with `finish` before it
+/// returns.
+struct MetaVertexBucketWriter<const K: usize> {
+    sender: Option<mpsc::SyncSender<MetaVertexBucketJob<K>>>,
+    handle: Option<std::thread::JoinHandle<Result<Duration, SerialCollationError>>>,
+}
+
+impl<const K: usize> MetaVertexBucketWriter<K> {
+    fn spawn(dir: &Path) -> Result<Self, SerialCollationError> {
+        let (sender, receiver) =
+            mpsc::sync_channel::<MetaVertexBucketJob<K>>(META_VERTEX_WRITE_QUEUE);
+        let thread_dir = dir.to_path_buf();
+        let handle = std::thread::Builder::new()
+            .name("meta-vertex-writer".to_owned())
+            .spawn(move || {
+                let mut busy = Duration::ZERO;
+                for job in receiver {
+                    let started = Instant::now();
+                    write_meta_vertex_bucket(
+                        &thread_dir,
+                        job.bucket_id,
+                        &job.segments,
+                        job.path_id_base,
+                    )?;
+                    // Freed here, off the contracting thread.
+                    drop(job);
+                    busy += started.elapsed();
                 }
-                let offset = (chunk_id * records_per_chunk * record_len) as u64;
-                file.write_all_at(&encoded, offset)
-                    .map_err(|source| SerialCollationError::Io {
-                        path: path.clone(),
-                        source,
-                    })
+                Ok(busy)
             })
-    })
+            .map_err(|source| SerialCollationError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle: Some(handle),
+        })
+    }
+
+    /// Queues one bucket, waiting only while the queue is full.
+    fn submit(&mut self, job: MetaVertexBucketJob<K>) -> Result<(), SerialCollationError> {
+        let Some(sender) = self.sender.as_ref() else {
+            return Err(SerialCollationError::WorkerPanic);
+        };
+        if sender.send(job).is_ok() {
+            return Ok(());
+        }
+        // The writer only hangs up after an error: report that error.
+        self.join()?;
+        Err(SerialCollationError::WorkerPanic)
+    }
+
+    /// Waits for every queued bucket to be written, and returns how long the
+    /// writer was busy.
+    fn finish(mut self) -> Result<Duration, SerialCollationError> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<Duration, SerialCollationError> {
+        // Hanging up ends the writer's loop once the queue is empty.
+        self.sender = None;
+        let handle = self
+            .handle
+            .take()
+            .ok_or(SerialCollationError::WorkerPanic)?;
+        handle
+            .join()
+            .map_err(|_| SerialCollationError::WorkerPanic)?
+    }
+}
+
+impl<const K: usize> Drop for MetaVertexBucketWriter<K> {
+    /// After an error elsewhere, lets the writer finish what is queued and
+    /// stop, so no bucket is still being written once contraction returns.
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            let _ = self.join();
+        }
+    }
 }
 
 #[inline(always)]
@@ -16044,6 +16160,112 @@ mod parallel_discontinuity_tests {
             .num_threads(threads)
             .build()
             .unwrap()
+    }
+
+    /// Writes three buckets through the background writer, one of them empty,
+    /// and checks each record's dense path id against its position in the
+    /// concatenated segments.
+    fn check_meta_vertex_writer<const K: usize>() {
+        let dir = scratch_dir(&format!("meta-writer-k{K}"));
+        fs::create_dir_all(&dir).unwrap();
+        let meta = |i: u64| SerialMetaVertex::<K> {
+            vertex: Kmer::from_bits(u128::from(i) * 3 + 1),
+            partition: 0,
+            entry_side: if i.is_multiple_of(2) {
+                Side::Back
+            } else {
+                Side::Front
+            },
+            weight: i % 50 + 1,
+            is_cycle: i.is_multiple_of(11),
+        };
+        let jobs = vec![
+            (
+                2,
+                vec![
+                    (0..40_000).map(meta).collect::<Vec<_>>(),
+                    Vec::new(),
+                    (40_000..40_005).map(meta).collect(),
+                ],
+            ),
+            (3, vec![Vec::new()]),
+            (1, vec![(50_000..50_100).map(meta).collect()]),
+        ];
+        let mut writer = MetaVertexBucketWriter::<K>::spawn(&dir).unwrap();
+        let mut path_id_base = 7u64;
+        let mut expected = Vec::new();
+        for (bucket_id, segments) in jobs {
+            let flat = segments.iter().flatten().cloned().collect::<Vec<_>>();
+            expected.push((bucket_id, path_id_base, flat.clone()));
+            writer
+                .submit(MetaVertexBucketJob {
+                    bucket_id,
+                    path_id_base,
+                    segments,
+                })
+                .unwrap();
+            path_id_base += flat.len() as u64;
+        }
+        writer.finish().unwrap();
+        let record_len = vertex_path_info_record_len::<K>();
+        for (bucket_id, path_id_base, flat) in expected {
+            let path = vertex_path_info_bucket_path(&dir, bucket_id);
+            if flat.is_empty() {
+                assert!(!path.exists(), "an empty bucket got a file");
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), flat.len() * record_len);
+            for (index, (encoded, meta)) in bytes.chunks_exact(record_len).zip(&flat).enumerate() {
+                let record = decoded_vertex_path_info_record::<K>(encoded);
+                let path_id = if K <= 31 {
+                    meta.vertex
+                } else {
+                    Kmer::from_bits(u128::from(path_id_base) + index as u128)
+                };
+                assert_eq!(record.vertex, meta.vertex);
+                assert_eq!(
+                    record.info,
+                    PathInfo {
+                        path_id,
+                        rank: meta.weight,
+                        exit_side: meta.entry_side,
+                        is_cycle: meta.is_cycle,
+                    }
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn meta_vertex_writer_numbers_segments_like_one_vector() {
+        check_meta_vertex_writer::<31>();
+        check_meta_vertex_writer::<63>();
+    }
+
+    #[test]
+    fn meta_vertex_writer_reports_a_failed_write() {
+        // Never created, so the writer's first file fails.
+        let dir = scratch_dir("meta-writer-missing");
+        let mut writer = MetaVertexBucketWriter::<31>::spawn(&dir).unwrap();
+        let segments = vec![vec![SerialMetaVertex {
+            vertex: Kmer::from_bits(5),
+            partition: 1,
+            entry_side: Side::Back,
+            weight: 1,
+            is_cycle: false,
+        }]];
+        let submitted = writer.submit(MetaVertexBucketJob {
+            bucket_id: 1,
+            path_id_base: 0,
+            segments,
+        });
+        let finished = writer.finish().map(|_| ());
+        assert!(matches!(
+            submitted.and(finished),
+            Err(SerialCollationError::Io { .. })
+        ));
     }
 
     /// Fills every block with edges, some left in the matrix's own buffers

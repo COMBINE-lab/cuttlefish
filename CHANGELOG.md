@@ -91,6 +91,25 @@
   file when file descriptors run short. Full builds give the same 185,222,150
   unitigs, and colored builds the same color sets. Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
+- Discontinuity contraction and expansion run their one-thread steps in
+  parallel ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)).
+  Expansion reads each partition's row, diagonal and φ blocks in one pass of
+  1 MiB reads that every thread takes from, where one thread used to read the
+  φ block. At k > 31 it loads path-info files in parallel chunks and clears
+  its table by bumping a generation, as k ≤ 31 already did. Contraction keeps
+  its meta-vertices where its workers made them and writes them on a thread
+  of its own while the next partition contracts, flushes a column's blocks in
+  parallel, and empties only the table slots it used. On the 15 Gbp
+  pangenome at k = 63, on a shared 4-socket host at 64 threads, contraction
+  took 8.7–8.9 s, against 22.7–26.8 s, and expansion 13.5–14.3 s, against
+  48.1–50.6 s, so builds reached the end of expansion in 66.4–66.7 s,
+  against 113.9–120.3 s. On an idle 128-core node at 192 threads they took
+  6.8–7.3 s and 8.8–9.1 s, against 14.2–14.3 s and 37.5–37.8 s, with the work
+  directory on local NVMe, and 15.0–17.3 s and 62.3–79.6 s, against
+  33.0–36.1 s and 96.7–106.9 s, on NFS. The tables, the edge matrix and the
+  file formats are unchanged. Full builds give the same 185,222,150 unitigs,
+  and colored builds the same color sets. Details are in
+  [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++
   `weight_t` does, so a unitig of more than 65,536 local unitigs failed the

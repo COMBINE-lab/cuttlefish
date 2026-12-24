@@ -4002,3 +4002,193 @@ distinct color sets.
   the section above, are one candidate.
 - **The file count.** Eight; sixteen did no better on the SSD. On NFS the
   queue still filled at eight, and more files were not measured there.
+
+## Discontinuity contraction and expansion, in parallel
+
+After local contraction, the discontinuity graph is contracted one partition
+at a time, from the last partition to the first, and then expanded from the
+first to the last. On issue #70's input at k = 63, the two phases took about
+22 s and 46 s at 64 threads on the shared 192-thread host, and slightly
+longer at 192 threads. Most of that time went to steps that ran on one
+thread.
+
+### Where the time went
+
+A develop build with timers around each step of each partition, on the
+issue's input (k = 63, stopped once expansion completed), on the shared
+192-thread host (four Xeon Platinum 8160), with the work directory on ext4 on
+an SSD. Times are summed over the 128 partitions; cores are the step's CPU
+time over its wall time.
+
+| Contraction step | 64 threads | 192 threads |
+| --- | ---: | ---: |
+| Flush the column's block buffers, on one thread | 1.09 s | 1.26 s |
+| Clear the whole 537 MB table | 1.59 s | 1.36 s |
+| Scan the column in parallel, compressing the diagonal beside it | 6.00 s, 40 cores | 6.27 s, 92 cores |
+| Concatenate the scan tasks' meta-vertices, on one thread | 3.36 s | 3.75 s |
+| Finish the diagonal, mostly growing that vector | 3.87 s | 4.85 s |
+| Sweep the whole table for unprocessed entries | 0.85 s | 0.98 s |
+| Write the meta-vertices, in parallel into one file per partition | 3.44 s | 3.52 s |
+
+| Expansion step | 64 threads | 192 threads |
+| --- | ---: | ---: |
+| Clear the whole 470 MB path-info table | 1.62 s | 1.91 s |
+| Read the partition's path-info file, on one thread | 6.45 s | 7.13 s |
+| Insert its records, in parallel | 4.77 s | 4.23 s |
+| Walk the compressed diagonal's chains, on one thread | 1.06 s | 1.30 s |
+| Read the row's blocks, about six reads at a time | 2.39 s | 2.77 s |
+| Process the row's edges, in parallel | 3.08 s | 3.21 s |
+| Read and process the original diagonal, in one chunk | 1.44 s | 1.83 s |
+| Read the φ block, on one thread | 17.80 s | 20.17 s |
+| Process the φ edges, in parallel | 3.69 s | 3.62 s |
+
+- At 64 threads, of the 20.8 s the timers cover in contraction, steps on
+  one thread took 9.4 s, and of expansion's 43.2 s, 23.3 s. The two
+  full-table clears took another 3.2 s, and the meta-vertex writes 3.4 s:
+  4.3 GB at 1.25 GB/s, about what buffered writes into one file reach.
+- The φ blocks hold 304.9 million edges in all, 22.6 GB at 74 bytes each,
+  and one thread read each from the page cache, at about 1.3 GB/s.
+- From 64 to 192 threads, the parallel steps took as long on 2.4–2.8 times
+  the CPU, and the steps on one thread took 10–25% longer. More threads
+  added CPU, not speed, and the serial steps set most of the time.
+- Interleaving all memory across the host's four NUMA nodes made every
+  phase 20–35% slower than the default placement.
+
+### What changed
+
+The partition order, the tables, the edge matrix and every file format are as
+before; the steps that ran on one thread now run on all of them, or beside
+the next partition.
+
+- **Expansion reads a partition's edges in one parallel pass.** The
+  partition's row blocks, its original diagonal block and its φ block are
+  cut into record-aligned reads of at most 1 MiB, sorted into file order, and
+  every thread takes reads and processes the edges it read. The three kinds
+  are independent once the partition's path-info is loaded and its
+  compressed diagonal walked: row edges infer the path-info of vertices in
+  later partitions and append it to their files, as before; diagonal and φ
+  edges only read the table. One thread used to read the φ block, the row
+  went in runs of up to 16 MiB, and the original diagonal in one chunk.
+- **Path-info files load in parallel chunks at k > 31,** as they already did
+  at k ≤ 31, rather than read whole by one thread.
+- **The expansion table clears by generation at k > 31,** as the k ≤ 31
+  table already did by epoch. Each slot's tag carries a 16-bit generation,
+  and a tag of an older generation reads as empty, so clearing bumps the
+  generation. Every 65,535 clears, the slots are rewritten.
+- **Contraction keeps its meta-vertices where the scan made them.** The scan
+  tasks' vectors are kept as segments, in the order the dense path ids
+  follow, rather than concatenated and grown on one thread.
+- **A writer thread writes each partition's meta-vertex file** while the
+  next partition contracts, through a 1 MiB buffer, with the path ids as
+  before. Up to two partitions can wait for it; contraction joins it before
+  it returns, and reports its error if it fails.
+- **A column's block buffers flush in parallel** before its scan.
+- **The contraction table empties only the slots a partition filled.** Each
+  claim of an empty slot is recorded; the finishing step reads exactly those
+  slots, in parallel, and empties them as it goes. That replaces both a sweep
+  of the whole table and a clear of all of it for every partition.
+
+The phase logs name the new steps:
+
+```text
+cuttlefish: blocked contraction detail: setup 0.325s, partition contraction 7.667s, reinsertion 0.190s, meta write 0.589s (writer thread busy 6.032s), block flush 0.008s
+cuttlefish: blocked expansion phases: path-info load 5.215s, compressed diagonal 1.146s, row, diagonal and phi edges 7.339s
+```
+
+"meta write" is the time contraction waited for the writer, and "table
+clear" is gone from the "fused contraction phases" line.
+
+### Measurements
+
+On the shared 192-thread host, with the work directory on ext4 on an SSD,
+release builds of develop and the change ran three interleaved rounds at 64
+and at 192 threads, the order rotating by round, every run stopped once
+expansion completed. Before each run the host had a 1-minute load under 16,
+with other users at under 4 cores; during the runs, other users took 1.4–1.5
+cores on average and 2.7 at most. Phase CPU is the phase's wall time times
+the cores it kept busy.
+
+| Threads | Build | Contraction | Expansion | Contraction CPU | Expansion CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | develop | 22.68–26.81 s | 48.08–50.56 s | 482–497 s | 692–727 s |
+| 64 | change | 8.65–8.94 s | 13.52–14.30 s | 310–317 s | 640–698 s |
+| 192 | develop | 23.69–24.19 s | 47.36–48.33 s | 1,149–1,177 s | 1,404–1,519 s |
+| 192 | change | 9.70–9.87 s | 15.72–16.23 s | 832–845 s | 1,671–1,725 s |
+
+- The change was faster in every round: by 13.7–18.2 s in contraction and
+  34.5–36.9 s in expansion at 64 threads, and by 13.9–14.3 s and 31.6–32.1 s
+  at 192. At 64 threads the two phases took 22.3–23.1 s together, against
+  70.8–77.4 s.
+- Contraction's column scan took 6.0–6.6 s of its time, as in develop. The
+  meta-vertex writer was busy for 5.7–6.4 s at 64 threads and 7.1–7.2 s at
+  192, beside the following partitions, and contraction waited 0.2–0.7 s
+  for it in all.
+- At 64 threads, expansion's path-info loads took 5.0–5.2 s, against
+  13.8–14.2 s, and its edges 6.6–7.3 s, against 32.3–34.3 s.
+- On this host the change's contraction took about 1 s longer at 192
+  threads than at 64, and its expansion about 2 s longer, while develop's
+  phases took as long at both: more threads added CPU, not speed.
+
+On the idle 128-core node (2 × Xeon 6710E, two NUMA nodes), the same two
+builds ran three interleaved rounds at 64 and at 192 threads with the work
+directory on the node's NVMe drive, and two rounds at 192 threads with it on
+the shared network filesystem over NFSv3, alternating which build went first.
+
+| Storage | Threads | Build | Contraction | Expansion | Contraction CPU | Expansion CPU |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| NVMe | 64 | develop | 9.58–11.14 s | 21.09–23.46 s | 255–308 s | 272–284 s |
+| NVMe | 64 | change | 5.12–5.28 s | 8.32–9.10 s | 229–242 s | 334–385 s |
+| NVMe | 192 | develop | 14.18–14.33 s | 37.48–37.80 s | 773–824 s | 1,369–1,427 s |
+| NVMe | 192 | change | 6.84–7.26 s | 8.80–9.14 s | 587–613 s | 736–760 s |
+| NFS | 192 | develop | 32.97–36.06 s | 96.71–106.95 s | 817–821 s | 1,399 s |
+| NFS | 192 | change | 14.95–17.28 s | 62.28–79.58 s | 631–643 s | 728–752 s |
+
+- On NVMe the change was faster in every round: by 4.3–5.9 s in contraction
+  and 12.8–14.4 s in expansion at 64 threads, and by 6.9–7.4 s and
+  28.4–28.8 s at 192. At 192 threads, which oversubscribe the 128 cores,
+  develop's contraction took 27–50% longer than at 64 and its expansion
+  60–79% longer; the change's expansion took as long as at 64 threads, and
+  its contraction 1.6–2.1 s longer.
+- On NFS the change was faster in both rounds: by 15.7 and 21.1 s in
+  contraction, and by 34.4 and 27.4 s in expansion. In contraction, develop
+  spent 12.1–13.3 s writing its meta-vertices, while the change's writer
+  was busy for 10.9–11.9 s beside the following partitions and contraction
+  waited 1.7–2.0 s for it. In expansion, the path-info loads took
+  10.8–12.0 s, against 26.2–28.6 s, and the edge pass 45.3–62.7 s, against
+  65.4–72.7 s for develop's row, diagonal and φ steps. That pass writes the
+  inferred path-info into later partitions' files and the path records into
+  theirs, all on the network filesystem, and the phase kept 9–12 cores busy.
+  The filesystem varied between runs: partitioning took 21.4–29.0 s, against
+  2.7–2.8 s on NVMe, and a 4.3 GB `dd` wrote at 684 MB/s.
+- Local contraction, which the change does not touch, took 31.3–34.7 s in
+  the change's runs at 192 threads on NVMe and 30.0–30.8 s in develop's,
+  for the same worker time; at 64 threads, and on the shared host, it took
+  as long in both.
+
+Full builds at 64 threads on the shared host gave the same graph as 3.1.0
+and develop, uncolored from the FASTA and colored from the input split into
+64 files: all 185,222,150 strand-normalized unitigs matched by `cuttlefish
+compare`, and, colored, develop's 34,512,347 distinct color sets. Every run
+on both hosts reported develop's 105,234,834 meta-vertices, 122,943,297
+reinserted edges and 334,784,448 path-info edge records, with none
+unresolved. Builds stopped after expansion reached its end in 66.4–66.7 s at
+64 threads on the shared host, against 113.9–120.3 s, and the uncolored full
+build took 83.7 s in all.
+
+### Left as it was
+
+- **The compressed diagonal's walk** stays on one thread, since each chain
+  resolves from its end. It took 1.2–1.6 s on the shared host and 1.1–1.3 s
+  on the node, a little longer than develop's 1.1–1.2 s and 0.9–1.2 s; why
+  is not measured.
+- **The meta-vertex writer** encodes each record as it writes it. At 192
+  threads on the shared host it was busy for 7.1 s of contraction's 9.8 s,
+  so a faster contraction would wait for it unless the records were encoded
+  in parallel first.
+- **Partitions are still expanded one after another.** A partition's
+  path-info load and its compressed diagonal's walk finish before its edges
+  start, and took 6.2–6.4 s of expansion's 13.5–14.3 s at 64 threads on the
+  shared host. Loading the next partition beside the current one's edges
+  would need a second table.
+- **Discontinuity contraction** still writes the edges it appends under the
+  block's lock.

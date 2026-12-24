@@ -7607,24 +7607,56 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
         *insert_elapsed += total_insert / worker_count as u32;
         return Ok(());
     }
-    let phase = Instant::now();
-    let bytes = fs::read(&path).map_err(|source| SerialCollationError::Io {
+    // Wide records have no fixed in-memory layout to read straight into, but
+    // they are fixed-width on disk, so workers still claim whole-record
+    // chunks and each reads its own: no thread reads the bucket alone first.
+    let records_per_chunk = (1024 * 1024 / record_len).max(1);
+    let record_count = byte_len / record_len;
+    let chunk_count = record_count.div_ceil(records_per_chunk);
+    if chunk_count == 0 {
+        return Ok(());
+    }
+    let next_record = AtomicUsize::new(0);
+    let file = File::open(&path).map_err(|source| SerialCollationError::Io {
         path: path.clone(),
         source,
     })?;
-    *read_elapsed += phase.elapsed();
-    let records_per_chunk = (1024 * 1024 / record_len).max(1);
-    let phase = Instant::now();
-    pool.install(|| {
-        bytes
-            .par_chunks(records_per_chunk * record_len)
-            .for_each(|block| {
-                for chunk in block.chunks_exact(record_len) {
-                    map.insert_encoded(chunk);
+    let worker_count = pool.current_num_threads().max(1).min(chunk_count);
+    let worker_times = pool.install(|| {
+        (0..worker_count)
+            .into_par_iter()
+            .map(|_| {
+                let mut bytes = vec![0u8; records_per_chunk * record_len];
+                let mut read_time = Duration::default();
+                let mut insert_time = Duration::default();
+                loop {
+                    let start = next_record.fetch_add(records_per_chunk, Ordering::Relaxed);
+                    if start >= record_count {
+                        break;
+                    }
+                    let count = records_per_chunk.min(record_count - start);
+                    let chunk = &mut bytes[..count * record_len];
+                    let started = Instant::now();
+                    file.read_exact_at(chunk, (start * record_len) as u64)
+                        .map_err(|source| SerialCollationError::Io {
+                            path: path.clone(),
+                            source,
+                        })?;
+                    read_time += started.elapsed();
+                    let started = Instant::now();
+                    for record in chunk.chunks_exact(record_len) {
+                        map.insert_encoded(record);
+                    }
+                    insert_time += started.elapsed();
                 }
-            });
-    });
-    *insert_elapsed += phase.elapsed();
+                Ok::<_, SerialCollationError>((read_time, insert_time))
+            })
+            .collect::<Result<Vec<_>, SerialCollationError>>()
+    })?;
+    let total_read = worker_times.iter().map(|times| times.0).sum::<Duration>();
+    let total_insert = worker_times.iter().map(|times| times.1).sum::<Duration>();
+    *read_elapsed += total_read / worker_count as u32;
+    *insert_elapsed += total_insert / worker_count as u32;
     Ok(())
 }
 
@@ -16342,6 +16374,91 @@ mod parallel_discontinuity_tests {
             assert_eq!(table.get(first), Some(info(round, 1)));
             assert_eq!(table.get(second), Some(info(round, 2)));
         }
+    }
+
+    /// Loads a bucket that spans several read chunks into a table on four
+    /// threads, at both record widths.
+    fn check_chunked_path_info_load<const K: usize>() {
+        let dir = scratch_dir(&format!("path-info-k{K}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record_len = vertex_path_info_record_len::<K>();
+        let count = 3 * (1024 * 1024 / record_len) + 17;
+        let record = |i: usize| VertexPathInfo::<K> {
+            vertex: Kmer::from_bits(2 * i as u128 + 1),
+            info: PathInfo {
+                path_id: Kmer::from_bits(i as u128 + 5),
+                rank: (i % 1_000) as u64 + 1,
+                exit_side: if i.is_multiple_of(2) {
+                    Side::Front
+                } else {
+                    Side::Back
+                },
+                is_cycle: i.is_multiple_of(7),
+            },
+        };
+        let mut bytes = Vec::with_capacity(count * record_len);
+        for i in 0..count {
+            bytes.extend_from_slice(&encoded_vertex_path_info_record(&record(i))[..record_len]);
+        }
+        fs::write(vertex_path_info_bucket_path(&dir, 3), &bytes).unwrap();
+        let table = ExpansionPathInfoTable::<K>::with_max_entries(count);
+        table.clear();
+        let pool = pool(4);
+        let mut read = Duration::ZERO;
+        let mut insert = Duration::ZERO;
+        read_vertex_path_info_bucket_into::<K>(
+            &dir,
+            3,
+            &dir,
+            &table,
+            &pool,
+            &mut read,
+            &mut insert,
+        )
+        .unwrap();
+        for i in 0..count {
+            assert_eq!(
+                table.get(record(i).vertex),
+                Some(record(i).info),
+                "record {i}"
+            );
+        }
+        // A bucket no partition wrote loads nothing.
+        read_vertex_path_info_bucket_into::<K>(
+            &dir,
+            4,
+            &dir,
+            &table,
+            &pool,
+            &mut read,
+            &mut insert,
+        )
+        .unwrap();
+        // A torn bucket is refused.
+        fs::write(
+            vertex_path_info_bucket_path(&dir, 5),
+            &bytes[..record_len + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            read_vertex_path_info_bucket_into::<K>(
+                &dir,
+                5,
+                &dir,
+                &table,
+                &pool,
+                &mut read,
+                &mut insert
+            ),
+            Err(SerialCollationError::MalformedCoordBucket(_))
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_info_buckets_load_in_parallel_chunks() {
+        check_chunked_path_info_load::<31>();
+        check_chunked_path_info_load::<63>();
     }
 
     /// Writes three buckets through the background writer, one of them empty,

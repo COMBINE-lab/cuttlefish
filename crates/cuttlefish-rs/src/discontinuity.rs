@@ -2127,6 +2127,9 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
         Ok(())
     }
 
+    /// Flushes one block's buffer. Contraction flushes a whole column at once
+    /// in `flush_blocked_column`, so only tests flush a single block.
+    #[cfg(test)]
     fn flush_block(&mut self, row: usize, col: usize) -> Result<(), SerialCollationError> {
         let idx = self.block_index(row, col);
         let containers = Arc::clone(&self.containers);
@@ -3422,17 +3425,7 @@ impl SerialDiscontinuityContractor {
         timings: &mut BlockedContractTimings,
     ) -> Result<(PartitionContraction<K>, u64), SerialCollationError> {
         let phase = Instant::now();
-        // The matrix's own buffer flushes first so the merged extent list stays
-        // in write order.
-        for row in 0..=partition {
-            matrix.flush_block(row, partition)?;
-            let added = appenders.merge_block_into(matrix, row, partition)?;
-            if added != 0 {
-                matrix.stats.edges += added as u64;
-                matrix.stats.phi_edges += u64::from(row == 0) * added as u64;
-                matrix.stats.diagonal_edges += u64::from(row == partition) * added as u64;
-            }
-        }
+        Self::flush_blocked_column(matrix, appenders, partition, pool)?;
         timings.flush += phase.elapsed();
         let phase = Instant::now();
         table.clear(threads, pool);
@@ -3614,6 +3607,45 @@ impl SerialDiscontinuityContractor {
         let mut contracted = contracted;
         contracted.stats.output_edges += pre_reinserted_edges;
         Ok((contracted, pre_reinserted_edges))
+    }
+
+    /// Writes out everything still buffered for column `partition`, then
+    /// hands the appenders' extents over to the matrix.
+    ///
+    /// Each block's own buffer flushes before its appender's, so the merged
+    /// extent list stays in write order. The column's blocks lie in separate
+    /// files, one per row under the default axis, so the blocks flush in
+    /// parallel; the hand-over that follows touches no file.
+    fn flush_blocked_column<const K: usize>(
+        matrix: &mut BlockedEdgeMatrix<K>,
+        appenders: &ConcurrentBlockedEdgeWriters,
+        partition: usize,
+        pool: &ThreadPool,
+    ) -> Result<(), SerialCollationError> {
+        let stride = matrix.partition_count();
+        let containers = Arc::clone(&matrix.containers);
+        let column = matrix
+            .blocks
+            .chunks_mut(stride)
+            .take(partition + 1)
+            .enumerate()
+            .map(|(row, blocks)| (row * stride + partition, &mut blocks[partition]))
+            .collect::<Vec<_>>();
+        pool.install(|| {
+            column.into_par_iter().try_for_each(|(block_index, block)| {
+                flush_blocked_edge_block(&containers, block_index, block)?;
+                appenders.flush_block(block_index)
+            })
+        })?;
+        for row in 0..=partition {
+            let added = appenders.merge_block_into(matrix, row, partition)?;
+            if added != 0 {
+                matrix.stats.edges += added as u64;
+                matrix.stats.phi_edges += u64::from(row == 0) * added as u64;
+                matrix.stats.diagonal_edges += u64::from(row == partition) * added as u64;
+            }
+        }
+        Ok(())
     }
 
     fn finish_atomic_partition<const K: usize>(
@@ -15990,5 +16022,116 @@ mod local_edge_writer_tests {
             }
             assert_eq!(first_seen, expected_order, "groups follow first appearance");
         }
+    }
+}
+
+#[cfg(test)]
+mod parallel_discontinuity_tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "cf3-parallel-discontinuity-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        directory
+    }
+
+    fn pool(threads: usize) -> ThreadPool {
+        ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }
+
+    /// Fills every block with edges, some left in the matrix's own buffers
+    /// and more through appenders that write some out and keep the rest, then
+    /// flushes one column: its blocks must hold exactly their edges with
+    /// nothing buffered, and every other block must be as it was.
+    #[test]
+    fn flushing_a_column_hands_every_block_over() {
+        let dir = scratch_dir("column-flush");
+        let mut matrix = BlockedEdgeMatrix::<31>::create(&dir, 4).unwrap();
+        let partition_count = matrix.partition_count();
+        let record_len = discontinuity_edge_record_len::<31>();
+        let mut appenders = ConcurrentBlockedEdgeWriters::new(&matrix);
+        appenders.buffer_bytes = 5 * record_len;
+        let mut expected = vec![Vec::new(); partition_count * partition_count];
+        let mut unitig_index = 0usize;
+        let mut prepared = |block: usize, count: usize| {
+            (0..count)
+                .map(|_| {
+                    unitig_index += 1;
+                    let edge = DiscontinuityEdge::<31> {
+                        first: MatrixEndpoint::Vertex(DiscontinuityEndpoint {
+                            vertex: Kmer::from_bits(unitig_index as u128 * 2 + 1),
+                            side: Side::Back,
+                        }),
+                        second: MatrixEndpoint::Phi,
+                        weight: 1,
+                        unitig_bucket: 0,
+                        unitig_index,
+                        unitig_exit_side: Side::Front,
+                        phantom_unitig: None,
+                        swapped: false,
+                    };
+                    expected[block].push(edge.unitig_index);
+                    PreparedBlockedEdge {
+                        block,
+                        bytes: encode_discontinuity_edge(&edge),
+                        phi: block < partition_count,
+                        diagonal: block / partition_count == block % partition_count,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for row in 0..partition_count {
+            for col in row..partition_count {
+                let block = matrix.block_index(row, col);
+                let own = prepared(block, 3);
+                matrix.add_prepared_edges_absolute(&own).unwrap();
+                let appended = prepared(block, 4 + row + col);
+                appenders.add_batch(&appended).unwrap();
+            }
+        }
+        let column = 3;
+        SerialDiscontinuityContractor::flush_blocked_column(
+            &mut matrix,
+            &appenders,
+            column,
+            &pool(4),
+        )
+        .unwrap();
+        for row in 0..partition_count {
+            for col in row..partition_count {
+                let block = matrix.block_index(row, col);
+                let appender = &appenders.blocks[block];
+                let pending = appender.buffer.lock().unwrap().len();
+                if col == column {
+                    assert!(matrix.blocks[block].buffer.is_empty());
+                    assert_eq!(pending, 0);
+                    let mut read = matrix
+                        .read_flushed_block(row, col)
+                        .unwrap()
+                        .into_iter()
+                        .map(|edge| edge.unitig_index)
+                        .collect::<Vec<_>>();
+                    read.sort_unstable();
+                    assert_eq!(read, expected[block], "block ({row}, {col})");
+                } else {
+                    // Untouched: its own three edges still buffered, and the
+                    // appender still holds what it took.
+                    assert_eq!(matrix.blocks[block].edges, 3);
+                    assert_eq!(matrix.blocks[block].buffer.len(), 3 * record_len);
+                    assert_eq!(
+                        appender.edges.load(Ordering::Relaxed),
+                        expected[block].len() - 3
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

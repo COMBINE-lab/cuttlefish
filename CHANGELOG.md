@@ -115,6 +115,9 @@
   an exhaustive `match` on it needs another arm. Building `cuttlefish-rs` on
   its own now needs a C compiler, for the bundled libzstd; the command-line
   tool's default jemalloc build already did.
+- `cuttlefish -V` prints the version, as `--version` does. It used to print
+  the help and exit with 1, because the command is lowercased before it is
+  matched. `-v` now prints the version too.
 
 ## 3.1.0
 

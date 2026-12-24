@@ -257,7 +257,8 @@ where
             print_top_help();
             Ok(0)
         }
-        "version" | "--version" | "-V" => {
+        // The command is lowercased above, so `-V` arrives here as `-v`.
+        "version" | "--version" | "-v" => {
             println!("cuttlefish {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
         }
@@ -610,3 +611,18 @@ impl std::fmt::Display for CliError {
 }
 
 impl std::error::Error for CliError {}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+
+    #[test]
+    fn version_flags_print_the_version() {
+        // `-V` used to fall through to the help, with exit code 1: the
+        // command is lowercased before it is matched.
+        for flag in ["version", "--version", "-V"] {
+            let code = run(std::iter::once(flag.to_string())).unwrap();
+            assert_eq!(code, 0, "`cuttlefish {flag}` exited with {code}");
+        }
+    }
+}

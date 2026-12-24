@@ -2213,7 +2213,6 @@ struct ExternalBlockedContraction<const K: usize> {
 #[derive(Default)]
 struct BlockedContractTimings {
     flush: Duration,
-    clear: Duration,
     diagonal: Duration,
     read: Duration,
     scan: Duration,
@@ -2224,8 +2223,8 @@ struct BlockedContractTimings {
     /// Serial per-partition setup: stat'ing every column block and building the
     /// read-task list.
     tasks: Duration,
-    /// Collecting the scan tasks' outputs: their meta-vertex segments are
-    /// moved, not copied.
+    /// Collecting the scan tasks' outputs: their meta-vertex segments and
+    /// claimed slots are moved, not copied.
     gather: Duration,
     finish: Duration,
 }
@@ -2769,10 +2768,24 @@ struct PartitionColumnScanOutput<const K: usize> {
     input_non_diagonal_edges: u64,
 }
 
+/// What one scan task of the blocked contraction collects while it absorbs
+/// edges into the partition table.
+struct PartitionAbsorbOutput<const K: usize> {
+    /// Edges joined at a vertex, ready for their blocks.
+    edges: Vec<PreparedBlockedEdge>,
+    meta_vertices: Vec<SerialMetaVertex<K>>,
+    /// The table slots this task claimed. The sweep reads exactly these and
+    /// empties them for the next column.
+    claimed: Vec<usize>,
+}
+
 /// The blocked contraction's column scan, gathered from its tasks.
 struct BlockedColumnScan<const K: usize> {
     /// Each task's meta-vertices, in task order.
     meta_segments: Vec<Vec<SerialMetaVertex<K>>>,
+    /// Each task's claimed table slots; disjoint, since a slot is claimed once
+    /// per column.
+    claimed_slots: Vec<Vec<usize>>,
     input_non_diagonal_edges: u64,
 }
 
@@ -3447,9 +3460,8 @@ impl SerialDiscontinuityContractor {
         let phase = Instant::now();
         Self::flush_blocked_column(matrix, appenders, partition, pool)?;
         timings.flush += phase.elapsed();
-        let phase = Instant::now();
-        table.clear(threads, pool);
-        timings.clear += phase.elapsed();
+        // The table needs no clearing: the previous column's sweep emptied
+        // every slot that column claimed.
 
         let diagonal_read_started = Instant::now();
         let diagonal_edges = matrix.read_flushed_block(partition, partition)?;
@@ -3559,8 +3571,11 @@ impl SerialDiscontinuityContractor {
                                     }
                                     BlockedReadTask::Memory(bytes) => bytes,
                                 };
-                                let mut prepared = Vec::with_capacity(bytes.len() / record_len / 2);
-                                let mut meta_vertices = Vec::new();
+                                let mut absorbed = PartitionAbsorbOutput {
+                                    edges: Vec::with_capacity(bytes.len() / record_len / 2),
+                                    meta_vertices: Vec::new(),
+                                    claimed: Vec::new(),
+                                };
                                 let mut input_edges = 0u64;
                                 for encoded in bytes.chunks_exact(record_len) {
                                     let Some((vertex, incoming)) =
@@ -3574,12 +3589,17 @@ impl SerialDiscontinuityContractor {
                                         incoming,
                                         partition,
                                         matrix.vertex_partitions,
-                                        &mut prepared,
-                                        &mut meta_vertices,
+                                        &mut absorbed,
                                     );
                                 }
-                                let emitted = emit_prepared_edge_batch(&mut prepared, appenders)?;
-                                Ok::<_, SerialCollationError>((meta_vertices, input_edges, emitted))
+                                let emitted =
+                                    emit_prepared_edge_batch(&mut absorbed.edges, appenders)?;
+                                Ok::<_, SerialCollationError>((
+                                    absorbed.meta_vertices,
+                                    absorbed.claimed,
+                                    input_edges,
+                                    emitted,
+                                ))
                             },
                         )
                         .collect::<Result<Vec<_>, SerialCollationError>>();
@@ -3607,17 +3627,22 @@ impl SerialDiscontinuityContractor {
         // task order, the segments get the same dense path ids a single
         // concatenated vector would, without a partition's worth of copying.
         let mut meta_segments = Vec::with_capacity(outputs.len());
+        let mut claimed_slots = Vec::with_capacity(outputs.len());
         let mut input_non_diagonal_edges = 0;
         let mut pre_reinserted_edges = 0u64;
-        for (local_meta, local_input, local_emitted) in outputs {
+        for (local_meta, local_claimed, local_input, local_emitted) in outputs {
             if !local_meta.is_empty() {
                 meta_segments.push(local_meta);
+            }
+            if !local_claimed.is_empty() {
+                claimed_slots.push(local_claimed);
             }
             input_non_diagonal_edges += local_input;
             pre_reinserted_edges += local_emitted;
         }
         let scan = BlockedColumnScan {
             meta_segments,
+            claimed_slots,
             input_non_diagonal_edges,
         };
         timings.gather += gather_started.elapsed();
@@ -3764,7 +3789,7 @@ impl SerialDiscontinuityContractor {
             phantom_edges += local_phantoms;
         }
 
-        let phantom_outputs = table.map_live_chunks(threads, pool, |entries| {
+        let phantom_outputs = table.drain_claimed(&scan.claimed_slots, pool, |entries| {
             let mut local_edges = Vec::new();
             let mut local_expansion = Vec::new();
             let mut local_meta = Vec::new();
@@ -4003,9 +4028,8 @@ impl SerialDiscontinuityContractor {
         );
         {
             eprintln!(
-                "cuttlefish: fused contraction phases: column flush {:.3}s, table clear {:.3}s, diagonal {:.3}s, raw read {:.3}s, table scan {:.3}s, scan/diagonal join wall {:.3}s, task setup {:.3}s, gather {:.3}s, finalize {:.3}s",
+                "cuttlefish: fused contraction phases: column flush {:.3}s, diagonal {:.3}s, raw read {:.3}s, table scan {:.3}s, scan/diagonal join wall {:.3}s, task setup {:.3}s, gather {:.3}s, finalize {:.3}s",
                 direct_timings.flush.as_secs_f64(),
-                direct_timings.clear.as_secs_f64(),
                 direct_timings.diagonal.as_secs_f64(),
                 direct_timings.read.as_secs_f64(),
                 direct_timings.scan.as_secs_f64(),
@@ -12715,16 +12739,26 @@ impl<const K: usize> AtomicPartitionTable<K> {
         }
     }
 
-    fn clear(&self, threads: usize, pool: &ThreadPool) {
-        let workers = threads.max(1).min(self.slots.len());
-        let chunk = self.slots.len().div_ceil(workers);
-        pool.install(|| {
-            self.slots.par_chunks(chunk).for_each(|slots| {
-                for slot in slots {
-                    slot.key.store(Self::EMPTY, Ordering::Relaxed);
-                }
-            })
-        });
+    /// Reads the entry in slot `idx`, which this column claimed, and empties
+    /// the slot.
+    fn take_slot(&self, idx: usize) -> (Kmer<K>, PartitionOtherEnd<K>) {
+        let slot = &self.slots[idx];
+        let key = slot.key.load(Ordering::Relaxed);
+        debug_assert!(
+            key & Self::LOCKED == 0,
+            "claimed slot {idx} is not published"
+        );
+        let value = unsafe { (*slot.value.get()).assume_init() }.unpack::<K>();
+        slot.key.store(Self::EMPTY, Ordering::Relaxed);
+        (Kmer::from_bits(key as u128), value)
+    }
+
+    #[cfg(test)]
+    fn live_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.key.load(Ordering::Relaxed) != Self::EMPTY)
+            .count()
     }
 
     fn absorb_prepared(
@@ -12733,8 +12767,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
         incoming: PartitionOtherEnd<K>,
         partition: usize,
         vertex_partitions: usize,
-        edges: &mut Vec<PreparedBlockedEdge>,
-        meta_vertices: &mut Vec<SerialMetaVertex<K>>,
+        out: &mut PartitionAbsorbOutput<K>,
     ) {
         let key = vertex.as_u128() as u64;
         debug_assert!(K <= 31 && key != Self::EMPTY);
@@ -12758,7 +12791,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
                 }
                 let existing = unsafe { (*slot.value.get()).assume_init() }.unpack::<K>();
                 if existing.endpoint.is_phi() && incoming.endpoint.is_phi() {
-                    meta_vertices.push(two_weight_meta_vertex(
+                    out.meta_vertices.push(two_weight_meta_vertex(
                         vertex,
                         partition,
                         incoming.side_at_current,
@@ -12767,7 +12800,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
                         false,
                     ));
                 } else if !existing.in_same_part {
-                    edges.push(prepare_existing_blocked_edge(
+                    out.edges.push(prepare_existing_blocked_edge(
                         join_other_ends(
                             incoming.endpoint,
                             existing.endpoint,
@@ -12801,6 +12834,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
                 }
                 unsafe { (*slot.value.get()).write(CompactPartitionOtherEnd::pack(incoming)) };
                 slot.key.store(key, Ordering::Release);
+                out.claimed.push(idx);
                 return;
             }
             if observed & Self::LOCKED != 0 {
@@ -12899,16 +12933,30 @@ impl<const K: usize> WidePartitionTable<K> {
         }
     }
 
-    fn clear(&self, threads: usize, pool: &ThreadPool) {
-        let workers = threads.max(1).min(self.slots.len());
-        let chunk = self.slots.len().div_ceil(workers);
-        pool.install(|| {
-            self.slots.par_chunks(chunk).for_each(|slots| {
-                for slot in slots {
-                    slot.tag.store(Self::EMPTY, Ordering::Relaxed);
-                }
-            })
-        });
+    /// Reads the entry in slot `idx`, which this column claimed, and empties
+    /// the slot.
+    fn take_slot(&self, idx: usize) -> (Kmer<K>, PartitionOtherEnd<K>) {
+        let slot = &self.slots[idx];
+        debug_assert!(
+            slot.tag.load(Ordering::Relaxed) > Self::LOCKED,
+            "claimed slot {idx} is not published"
+        );
+        let entry = unsafe {
+            (
+                (*slot.key.get()).assume_init(),
+                (*slot.value.get()).assume_init(),
+            )
+        };
+        slot.tag.store(Self::EMPTY, Ordering::Relaxed);
+        entry
+    }
+
+    #[cfg(test)]
+    fn live_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.tag.load(Ordering::Relaxed) != Self::EMPTY)
+            .count()
     }
 
     fn absorb_prepared(
@@ -12917,8 +12965,7 @@ impl<const K: usize> WidePartitionTable<K> {
         incoming: PartitionOtherEnd<K>,
         partition: usize,
         vertex_partitions: usize,
-        edges: &mut Vec<PreparedBlockedEdge>,
-        meta_vertices: &mut Vec<SerialMetaVertex<K>>,
+        out: &mut PartitionAbsorbOutput<K>,
     ) {
         let tag = Self::tag(vertex);
         let mut idx = self.index(vertex);
@@ -12948,6 +12995,7 @@ impl<const K: usize> WidePartitionTable<K> {
                     (*slot.value.get()).write(incoming);
                 }
                 slot.tag.store(tag, Ordering::Release);
+                out.claimed.push(idx);
                 return;
             }
             if observed != tag || unsafe { (*slot.key.get()).assume_init() } != vertex {
@@ -12964,7 +13012,7 @@ impl<const K: usize> WidePartitionTable<K> {
             }
             let existing = unsafe { (*slot.value.get()).assume_init() };
             if existing.endpoint.is_phi() && incoming.endpoint.is_phi() {
-                meta_vertices.push(two_weight_meta_vertex(
+                out.meta_vertices.push(two_weight_meta_vertex(
                     vertex,
                     partition,
                     incoming.side_at_current,
@@ -12973,7 +13021,7 @@ impl<const K: usize> WidePartitionTable<K> {
                     false,
                 ));
             } else if !existing.in_same_part {
-                edges.push(prepare_existing_blocked_edge(
+                out.edges.push(prepare_existing_blocked_edge(
                     join_other_ends(
                         incoming.endpoint,
                         existing.endpoint,
@@ -13061,10 +13109,12 @@ impl<const K: usize> PartitionTable<K> {
         }
     }
 
-    fn clear(&self, threads: usize, pool: &ThreadPool) {
+    /// Slots holding an entry; zero between columns.
+    #[cfg(test)]
+    fn live_slots(&self) -> usize {
         match self {
-            Self::Compact(table) => table.clear(threads, pool),
-            Self::Wide(table) => table.clear(threads, pool),
+            Self::Compact(table) => table.live_slots(),
+            Self::Wide(table) => table.live_slots(),
         }
     }
 
@@ -13075,26 +13125,15 @@ impl<const K: usize> PartitionTable<K> {
         incoming: PartitionOtherEnd<K>,
         partition: usize,
         vertex_partitions: usize,
-        edges: &mut Vec<PreparedBlockedEdge>,
-        meta_vertices: &mut Vec<SerialMetaVertex<K>>,
+        out: &mut PartitionAbsorbOutput<K>,
     ) {
         match self {
-            Self::Compact(table) => table.absorb_prepared(
-                vertex,
-                incoming,
-                partition,
-                vertex_partitions,
-                edges,
-                meta_vertices,
-            ),
-            Self::Wide(table) => table.absorb_prepared(
-                vertex,
-                incoming,
-                partition,
-                vertex_partitions,
-                edges,
-                meta_vertices,
-            ),
+            Self::Compact(table) => {
+                table.absorb_prepared(vertex, incoming, partition, vertex_partitions, out)
+            }
+            Self::Wide(table) => {
+                table.absorb_prepared(vertex, incoming, partition, vertex_partitions, out)
+            }
         }
     }
 
@@ -13114,49 +13153,30 @@ impl<const K: usize> PartitionTable<K> {
         }
     }
 
-    /// Runs `f` over every live entry, in parallel chunks of the slot array.
+    /// Runs `f` over every live entry and leaves the table empty.
+    ///
+    /// The scan's claimed slots are exactly the live ones, and each was
+    /// claimed once this column, so the lists are disjoint and a slot can be
+    /// emptied as soon as it is read. That replaces a sweep of the whole slot
+    /// array and a full clear before the next column, both sized by the
+    /// largest column rather than this one.
     ///
     /// The unprocessed-entry sweep is the one place that reads the table as
     /// storage rather than by key, so it is expressed here once instead of
     /// being written against either slot layout.
-    fn map_live_chunks<T, F>(&self, threads: usize, pool: &ThreadPool, f: F) -> Vec<T>
+    fn drain_claimed<T, F>(&self, claimed: &[Vec<usize>], pool: &ThreadPool, f: F) -> Vec<T>
     where
         F: Fn(&mut dyn Iterator<Item = (Kmer<K>, PartitionOtherEnd<K>)>) -> T + Sync + Send,
         T: Send,
     {
-        let chunk = self.slot_count().div_ceil(threads.max(1)).max(1);
         pool.install(|| match self {
-            Self::Compact(table) => table
-                .slots
-                .par_chunks(chunk)
-                .map(|slots| {
-                    f(&mut slots.iter().filter_map(|slot| {
-                        let key = slot.key.load(Ordering::Relaxed);
-                        (key != AtomicPartitionTable::<K>::EMPTY).then(|| {
-                            (
-                                Kmer::from_bits(key as u128),
-                                unsafe { (*slot.value.get()).assume_init() }.unpack::<K>(),
-                            )
-                        })
-                    }))
-                })
+            Self::Compact(table) => claimed
+                .par_iter()
+                .map(|slots| f(&mut slots.iter().map(|&idx| table.take_slot(idx))))
                 .collect::<Vec<_>>(),
-            Self::Wide(table) => table
-                .slots
-                .par_chunks(chunk)
-                .map(|slots| {
-                    f(&mut slots.iter().filter_map(|slot| {
-                        if slot.tag.load(Ordering::Relaxed) == WidePartitionTable::<K>::EMPTY {
-                            return None;
-                        }
-                        Some(unsafe {
-                            (
-                                (*slot.key.get()).assume_init(),
-                                (*slot.value.get()).assume_init(),
-                            )
-                        })
-                    }))
-                })
+            Self::Wide(table) => claimed
+                .par_iter()
+                .map(|slots| f(&mut slots.iter().map(|&idx| table.take_slot(idx))))
                 .collect::<Vec<_>>(),
         })
     }
@@ -16160,6 +16180,91 @@ mod parallel_discontinuity_tests {
             .num_threads(threads)
             .build()
             .unwrap()
+    }
+
+    /// Absorbs three kinds of vertex from parallel tasks, column after column
+    /// in one table: seen twice through φ (a meta-vertex), twice through
+    /// vertices (a joined edge), or once (an unprocessed entry). Each drain
+    /// must yield every entry exactly once and leave no slot behind.
+    fn check_claimed_drain<const K: usize>() {
+        const VERTICES: u128 = 3_000;
+        const TASKS: u128 = 8;
+        let pool = pool(4);
+        let table = PartitionTable::<K>::with_max_entries(VERTICES as usize);
+        for column in 0..3u128 {
+            let vertex = |i: u128| Kmer::<K>::from_bits(column * 1_000_000 + 2 * i + 1);
+            let other_end = |i: u128, weight| PartitionOtherEnd {
+                endpoint: if i.is_multiple_of(3) {
+                    MatrixEndpoint::Phi
+                } else {
+                    MatrixEndpoint::Vertex(DiscontinuityEndpoint {
+                        vertex: Kmer::from_bits(column * 1_000_000 + 2 * i + 2),
+                        side: Side::Front,
+                    })
+                },
+                side_at_current: Side::Back,
+                weight,
+                in_same_part: false,
+                processed: false,
+            };
+            let outputs = pool.install(|| {
+                (0..TASKS)
+                    .into_par_iter()
+                    .map(|task| {
+                        let mut out = PartitionAbsorbOutput {
+                            edges: Vec::new(),
+                            meta_vertices: Vec::new(),
+                            claimed: Vec::new(),
+                        };
+                        for i in (task..VERTICES).step_by(TASKS as usize) {
+                            table.absorb_prepared(vertex(i), other_end(i, 1), 1, 4, &mut out);
+                        }
+                        // The second edges arrive from another task.
+                        for i in ((task + 1) % TASKS..VERTICES).step_by(TASKS as usize) {
+                            if i % 3 != 2 {
+                                table.absorb_prepared(vertex(i), other_end(i, 2), 1, 4, &mut out);
+                            }
+                        }
+                        out
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let meta = outputs
+                .iter()
+                .map(|out| out.meta_vertices.len())
+                .sum::<usize>();
+            let joined = outputs.iter().map(|out| out.edges.len()).sum::<usize>();
+            assert_eq!(meta as u128, VERTICES / 3);
+            assert_eq!(joined as u128, VERTICES / 3);
+            let claimed = outputs
+                .into_iter()
+                .map(|out| out.claimed)
+                .collect::<Vec<_>>();
+            let mut all_claimed = claimed.iter().flatten().copied().collect::<Vec<_>>();
+            all_claimed.sort_unstable();
+            all_claimed.dedup();
+            assert_eq!(all_claimed.len() as u128, VERTICES, "a slot claimed twice");
+            assert_eq!(table.live_slots() as u128, VERTICES);
+
+            let drained = table.drain_claimed(&claimed, &pool, |entries| {
+                entries
+                    .map(|(vertex, end)| (vertex.as_u128(), end.processed))
+                    .collect::<Vec<_>>()
+            });
+            let mut drained = drained.into_iter().flatten().collect::<Vec<_>>();
+            drained.sort_unstable();
+            let expected = (0..VERTICES)
+                .map(|i| (vertex(i).as_u128(), i % 3 != 2))
+                .collect::<Vec<_>>();
+            assert_eq!(drained, expected);
+            assert_eq!(table.live_slots(), 0, "column {column} left slots behind");
+        }
+    }
+
+    #[test]
+    fn partition_table_drain_reads_and_empties_only_claimed_slots() {
+        check_claimed_drain::<31>();
+        check_claimed_drain::<63>();
     }
 
     /// Writes three buckets through the background writer, one of them empty,

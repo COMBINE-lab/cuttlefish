@@ -43,7 +43,7 @@ use crate::subgraph::{LocalSubgraph, LocalSubgraphError, LocalUnitigRef, LocalVe
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::cell::UnsafeCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
@@ -51,7 +51,7 @@ use std::mem::MaybeUninit;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex, MutexGuard, PoisonError,
     atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
@@ -907,17 +907,94 @@ fn edge_container_axis() -> EdgeContainerAxis {
     )
 }
 
+/// How many files the φ row's blocks are spread over under the row axis, one
+/// per group of adjacent columns.
+///
+/// Most edges have a φ endpoint (63% at k = 63 on the HPRC release 2
+/// pangenome), so the φ row holds most of the matrix's bytes, and every local
+/// subgraph appends to all of its blocks. Kept in one file, like any other
+/// row, its writes serialize on that file: a buffered write takes the file's
+/// inode lock, so several threads write one file little faster than one does.
+/// Spread over several files, the φ row is written in parallel, while each of
+/// its blocks still lies in a single file. Nothing reads the φ row as a
+/// whole: contraction reads one φ block per column, and expansion reads each
+/// partition's φ block alone.
+const DEFAULT_PHI_EDGE_FILES: usize = 8;
+
+/// The φ row's file count: `CF3_RS_PHI_EDGE_FILES` overrides
+/// `DEFAULT_PHI_EDGE_FILES`, and 1 keeps the φ row in one file like every
+/// other row.
+fn phi_edge_file_count() -> usize {
+    static FILES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FILES.get_or_init(|| {
+        std::env::var("CF3_RS_PHI_EDGE_FILES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&files| files > 0)
+            .unwrap_or(DEFAULT_PHI_EDGE_FILES)
+    })
+}
+
+/// Which file each block of the matrix goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EdgeContainerPlan {
+    /// Files shared out among the rows (or columns): one each where the
+    /// descriptor budget allows, otherwise fewer, taken round-robin.
+    axis_files: usize,
+    /// Column groups the φ row is split into. The first stays in the row's
+    /// own file and each of the others gets a file of its own; 1 when the φ
+    /// row is not split.
+    phi_groups: usize,
+}
+
+impl EdgeContainerPlan {
+    /// Plans the files for a matrix of `partition_count` rows within `budget`
+    /// descriptors, splitting the φ row into up to `phi_files` column groups.
+    ///
+    /// The rows come first: the φ row is split only once every row has a file
+    /// of its own, and only under the row axis, since under the column axis
+    /// its blocks already lie in every column's file. It never has more groups
+    /// than it has blocks.
+    fn new(
+        partition_count: usize,
+        axis: EdgeContainerAxis,
+        budget: usize,
+        phi_files: usize,
+    ) -> Self {
+        let axis_files = partition_count.min(budget.max(1));
+        let phi_groups = if axis == EdgeContainerAxis::Row && axis_files == partition_count {
+            phi_files
+                .min(partition_count.saturating_sub(1))
+                .min(budget.saturating_add(1).saturating_sub(axis_files))
+                .max(1)
+        } else {
+            1
+        };
+        Self {
+            axis_files,
+            phi_groups,
+        }
+    }
+
+    fn files(&self) -> usize {
+        self.axis_files + self.phi_groups - 1
+    }
+}
+
 /// The physical files backing the edge matrix.
 ///
 /// One file per container rather than one per block, cutting a 129x129 matrix
-/// from 16,641 files to 129. Appends reserve space with an atomic cursor and
-/// then pwrite, so no container-wide lock is held and nothing is opened or
-/// closed per flush.
+/// from 16,641 files to 129, and to 136 with the φ row in eight. Appends
+/// reserve space with an atomic cursor and then pwrite, so no container-wide
+/// lock is held and nothing is opened or closed per flush.
 #[derive(Debug)]
 struct EdgeContainers {
+    /// The rows' (or columns') files, then the φ row's other groups' files.
     files: Vec<EdgeContainerFile>,
     axis: EdgeContainerAxis,
     partition_count: usize,
+    axis_files: usize,
+    phi_groups: usize,
 }
 
 #[derive(Debug)]
@@ -936,15 +1013,36 @@ impl EdgeContainers {
             .saturating_sub(current_open_file_count())
             .saturating_sub(RESERVED_NON_MATRIX_DESCRIPTORS)
             / 2;
-        let container_count = partition_count.min(budget.max(1));
-        if container_count < partition_count {
+        let axis = edge_container_axis();
+        let plan = EdgeContainerPlan::new(partition_count, axis, budget, phi_edge_file_count());
+        if plan.axis_files < partition_count {
             eprintln!(
-                "cuttlefish: descriptor budget allows {container_count} edge-matrix container(s) rather than {partition_count}"
+                "cuttlefish: descriptor budget allows {} edge-matrix container(s) rather than {partition_count}",
+                plan.axis_files
             );
         }
-        let mut files = Vec::with_capacity(container_count);
-        for index in 0..container_count {
-            let path = dir.join(format!("{index:05}.edge"));
+        eprintln!(
+            "cuttlefish: edge matrix in {} file(s), the φ row's blocks in {} of them",
+            plan.files(),
+            plan.phi_groups
+        );
+        Self::create_with(dir, partition_count, axis, plan)
+    }
+
+    fn create_with(
+        dir: &Path,
+        partition_count: usize,
+        axis: EdgeContainerAxis,
+        plan: EdgeContainerPlan,
+    ) -> Result<Self, SerialCollationError> {
+        // Row (or column) `index` keeps the name it has always had; the φ
+        // row's other groups are named for row 0 and their group.
+        let names = (0..plan.axis_files)
+            .map(|index| format!("{index:05}.edge"))
+            .chain((1..plan.phi_groups).map(|group| format!("00000-{group:02}.edge")));
+        let mut files = Vec::with_capacity(plan.files());
+        for name in names {
+            let path = dir.join(name);
             let file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -963,23 +1061,43 @@ impl EdgeContainers {
         }
         Ok(Self {
             files,
-            axis: edge_container_axis(),
+            axis,
             partition_count,
+            axis_files: plan.axis_files,
+            phi_groups: plan.phi_groups,
         })
     }
 
     #[inline]
     fn container_index(&self, block_index: usize) -> usize {
+        let row = block_index / self.partition_count;
+        let col = block_index % self.partition_count;
         let axis_index = match self.axis {
-            EdgeContainerAxis::Row => block_index / self.partition_count,
-            EdgeContainerAxis::Column => block_index % self.partition_count,
+            EdgeContainerAxis::Row => {
+                if row == 0 && self.phi_groups > 1 {
+                    let group = self.phi_group(col);
+                    if group != 0 {
+                        return self.axis_files + group - 1;
+                    }
+                }
+                row
+            }
+            EdgeContainerAxis::Column => col,
         };
         // One file per row is the natural mapping and what a normal descriptor
         // limit allows. Under a tight one, rows share files: the cursor is
         // atomic so concurrent appends stay safe, and a shared container only
         // costs read locality, because a row's planned runs simply see the
         // other rows' bytes as gaps.
-        axis_index % self.files.len()
+        axis_index % self.axis_files
+    }
+
+    /// The column group of the φ row's block in column `col`. Its blocks are
+    /// in columns `1..partition_count`, split into runs of adjacent columns
+    /// as even as they divide.
+    #[inline]
+    fn phi_group(&self, col: usize) -> usize {
+        col.saturating_sub(1) * self.phi_groups / (self.partition_count - 1)
     }
 
     #[inline]
@@ -1260,8 +1378,13 @@ enum BlockedReadTask<'a> {
 }
 
 struct ConcurrentBlockedAppend {
-    /// Extents this block owns, ordered by flush. Only ever taken while the
-    /// block's buffer lock is held, so a block's order is its write order.
+    /// Extents this block owns. Their order need not be the order the edges
+    /// were appended in: local contraction's writer threads can finish two of
+    /// one block's buffers out of order. Nothing reads a block as a sequence.
+    /// Contraction reads a column's extents sorted by file offset and scans
+    /// them in parallel, and expansion processes a row's blocks in parallel
+    /// chunks, so a block is a multiset of records, as it already was across
+    /// the interleaved appends of concurrent workers.
     ///
     /// Every `.lock()` on these mutexes swallows poison with `into_inner()`.
     /// That is sound only because the release profile sets `panic = "abort"`:
@@ -1281,6 +1404,12 @@ struct ConcurrentBlockedEdgeWriters {
     blocks: Vec<ConcurrentBlockedAppend>,
     phi_edges: AtomicU64,
     diagonal_edges: AtomicU64,
+    /// A block's buffer is written out once the next record would take it past
+    /// this many bytes: `BLOCKED_EDGE_WRITE_BUFFER_BYTES` outside tests.
+    buffer_bytes: usize,
+    /// The writer threads' queue, when there are writer threads. Only local
+    /// contraction runs them; see `EdgeSpillQueue`.
+    spills: Option<EdgeSpillQueue>,
 }
 
 impl ConcurrentBlockedEdgeWriters {
@@ -1295,7 +1424,7 @@ impl ConcurrentBlockedEdgeWriters {
             .buffer
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        if buffer.len() + block.record_len > BLOCKED_EDGE_WRITE_BUFFER_BYTES {
+        if buffer.len() + block.record_len > self.buffer_bytes {
             self.spill(edge.block, &mut buffer)?;
         }
         buffer.extend_from_slice(&edge.bytes[..block.record_len]);
@@ -1319,7 +1448,23 @@ impl ConcurrentBlockedEdgeWriters {
                 .collect(),
             phi_edges: AtomicU64::new(0),
             diagonal_edges: AtomicU64::new(0),
+            buffer_bytes: BLOCKED_EDGE_WRITE_BUFFER_BYTES,
+            spills: None,
         }
+    }
+
+    /// Gives these writers a queue for `writers` writer threads, which the
+    /// caller runs with `run_spill_writer`. With none, each worker writes its
+    /// own full buffers, still outside the block's lock.
+    fn with_spill_writers(mut self, workers: usize, writers: usize) -> Self {
+        if writers > 0 {
+            // Two buffers in flight per worker and one per writer before a
+            // worker waits for one: room for the φ row's blocks, which tend
+            // to fill together, to queue at once.
+            let capacity = 2 * workers.max(1) + writers;
+            self.spills = Some(EdgeSpillQueue::new(capacity, self.buffer_bytes));
+        }
+        self
     }
 
     fn add_batch(&self, edges: &[PreparedBlockedEdge]) -> Result<(), SerialCollationError> {
@@ -1335,7 +1480,7 @@ impl ConcurrentBlockedEdgeWriters {
         let _hold = wait.acquired();
         for edge in edges {
             debug_assert_eq!(edge.block, edges[0].block);
-            if buffer.len() + block.record_len > BLOCKED_EDGE_WRITE_BUFFER_BYTES {
+            if buffer.len() + block.record_len > self.buffer_bytes {
                 self.spill(edges[0].block, &mut buffer)?;
             }
             buffer.extend_from_slice(&edge.bytes[..block.record_len]);
@@ -1344,51 +1489,160 @@ impl ConcurrentBlockedEdgeWriters {
         Ok(())
     }
 
+    /// Appends one subgraph's edges, rebased onto its unitigs.
+    ///
+    /// A block's lock is held only to copy records into its buffer. A full
+    /// buffer is swapped for the worker's empty `scratch.spare` and written
+    /// once the lock is released: by a writer thread when there are any, else
+    /// by this worker. A write that blocks therefore holds up only the thread
+    /// doing it, where it used to hold the block's lock, and every subgraph
+    /// appends to all of the φ row's blocks.
+    ///
+    /// Edges are grouped by block with a counting sort rather than by sorting
+    /// the 88-byte prepared edges, and blocks are visited in the order the
+    /// subgraph first names them, so workers do not all walk the φ row in
+    /// the same order.
     fn add_prepared_edges<const K: usize>(
         &self,
-        edges: &mut [PreparedBlockedEdge],
+        edges: &[PreparedBlockedEdge],
         unitig_base: usize,
         unitig_bucket: u16,
+        scratch: &mut EdgeAppendScratch,
     ) -> Result<(), SerialCollationError> {
         if edges.is_empty() {
             return Ok(());
         }
-        edges.sort_unstable_by_key(|edge| edge.block);
+        scratch.group(edges, self.blocks.len());
+        let EdgeAppendScratch {
+            order, runs, spare, ..
+        } = scratch;
+        if spare.is_none() {
+            *spare = Some(Vec::with_capacity(self.buffer_bytes));
+        }
         let unitig_off = blocked_edge_unitig_offset::<K>();
         let mut phi = 0u64;
         let mut diagonal = 0u64;
         let mut start = 0;
-        while start < edges.len() {
-            let block_id = edges[start].block;
-            let mut end = start + 1;
-            while end < edges.len() && edges[end].block == block_id {
-                end += 1;
-            }
+        for &(block_id, end) in runs.iter() {
             let block = &self.blocks[block_id];
-            let wait = LockWait::start(&EDGE_BUFFER_LOCK_PROFILE);
-            let mut buffer = block
-                .buffer
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let _hold = wait.acquired();
-            for edge in &edges[start..end] {
-                let mut bytes = edge.bytes;
-                add_unitig_base_to_encoded_edge::<K>(&mut bytes, unitig_off, unitig_base);
-                set_encoded_edge_unitig_bucket::<K>(&mut bytes, unitig_bucket);
-                if buffer.len() + block.record_len > BLOCKED_EDGE_WRITE_BUFFER_BYTES {
-                    self.spill(block_id, &mut buffer)?;
-                }
-                buffer.extend_from_slice(&bytes[..block.record_len]);
-                // Counted here rather than in two further passes over `edges`.
-                phi += u64::from(edge.phi);
-                diagonal += u64::from(edge.diagonal);
-            }
-            block.edges.fetch_add(end - start, Ordering::Relaxed);
+            let run = &order[start..end];
             start = end;
+            let mut next = 0;
+            while next < run.len() {
+                let mut full = None;
+                {
+                    let wait = LockWait::start(&EDGE_BUFFER_LOCK_PROFILE);
+                    let mut buffer = block.buffer.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _hold = wait.acquired();
+                    let first = next;
+                    while next < run.len() {
+                        if buffer.len() + block.record_len > self.buffer_bytes {
+                            // One swap per hold. Should the fresh buffer fill
+                            // as well, the lock is released to hand off the
+                            // first and fetch another spare.
+                            if full.is_some() {
+                                break;
+                            }
+                            let fresh = spare.take().expect("a spare buffer is held between swaps");
+                            full = Some(std::mem::replace(&mut *buffer, fresh));
+                        }
+                        let edge = &edges[run[next]];
+                        let mut bytes = edge.bytes;
+                        add_unitig_base_to_encoded_edge::<K>(&mut bytes, unitig_off, unitig_base);
+                        set_encoded_edge_unitig_bucket::<K>(&mut bytes, unitig_bucket);
+                        buffer.extend_from_slice(&bytes[..block.record_len]);
+                        // Counted here rather than in two further passes over `edges`.
+                        phi += u64::from(edge.phi);
+                        diagonal += u64::from(edge.diagonal);
+                        next += 1;
+                    }
+                    block.edges.fetch_add(next - first, Ordering::Relaxed);
+                }
+                if let Some(full) = full {
+                    self.write_out(block_id, full, spare)?;
+                }
+            }
         }
         self.phi_edges.fetch_add(phi, Ordering::Relaxed);
         self.diagonal_edges.fetch_add(diagonal, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Writes out a full buffer swapped out of `block_id`, and leaves an empty
+    /// buffer in `spare`. With writer threads, the full buffer is queued for
+    /// them in exchange for an emptied one, which once the queue is full means
+    /// waiting for a writer. Without, this thread writes it and keeps it,
+    /// emptied, as its spare.
+    fn write_out(
+        &self,
+        block_id: usize,
+        mut full: Vec<u8>,
+        spare: &mut Option<Vec<u8>>,
+    ) -> Result<(), SerialCollationError> {
+        let empty = match &self.spills {
+            Some(queue) => queue
+                .exchange(block_id, full)
+                .map_err(|EdgeSpillFailed| self.spill_failed_error())?,
+            None => {
+                self.spill(block_id, &mut full)?;
+                full
+            }
+        };
+        *spare = Some(empty);
+        Ok(())
+    }
+
+    /// What a worker returns when a writer thread has failed. The writer's
+    /// own error is the one reported: see `take_spill_error`.
+    fn spill_failed_error(&self) -> SerialCollationError {
+        SerialCollationError::Io {
+            path: self.containers.path_for(0),
+            source: std::io::Error::other("an edge-matrix writer thread failed"),
+        }
+    }
+
+    /// A writer thread: writes queued buffers until the queue is closed and
+    /// empty. After any writer fails, the rest of the queue is handed back
+    /// unwritten, so that no worker waits for an empty buffer that never comes.
+    fn run_spill_writer(&self) {
+        let Some(queue) = &self.spills else {
+            return;
+        };
+        while let Some((block_id, mut buffer, failed)) = queue.next_full() {
+            if !failed {
+                let started = Instant::now();
+                let bytes = buffer.len() as u64;
+                match self.spill(block_id, &mut buffer) {
+                    Ok(()) => queue.record_write(bytes, started.elapsed()),
+                    Err(err) => queue.fail(err),
+                }
+            }
+            buffer.clear();
+            queue.give_back(buffer);
+        }
+    }
+
+    /// Queues every block's partly filled buffer, so that the writer threads
+    /// write the last of the matrix in parallel. Call once the workers have
+    /// stopped, and before closing the queue.
+    fn queue_partial_buffers(&self) {
+        let Some(queue) = &self.spills else {
+            return;
+        };
+        for (block_id, block) in self.blocks.iter().enumerate() {
+            let buffer =
+                std::mem::take(&mut *block.buffer.lock().unwrap_or_else(PoisonError::into_inner));
+            if !buffer.is_empty() && queue.push_final(block_id, buffer).is_err() {
+                // A writer failed; that error is the one to report.
+                return;
+            }
+        }
+    }
+
+    /// The first error a writer thread hit, if any. It outranks any worker's
+    /// error, which may only say that a writer failed.
+    fn take_spill_error(&self) -> Option<SerialCollationError> {
+        self.spills.as_ref().and_then(EdgeSpillQueue::take_error)
     }
 
     fn finish_into<const K: usize>(
@@ -1504,6 +1758,276 @@ fn push_coalesced_extent(extents: &mut Vec<BlockExtent>, extent: BlockExtent) {
     }
 }
 
+/// A local-contraction worker's scratch for appending its edges, kept from
+/// one subgraph to the next.
+#[derive(Default)]
+struct EdgeAppendScratch {
+    /// Per-block edge counts while grouping; all zero between calls.
+    counts: Vec<usize>,
+    /// Indices of the edges being appended, grouped by block.
+    order: Vec<usize>,
+    /// Each block the edges name, with the end of its group in `order`, in
+    /// the order the edges first name it.
+    runs: Vec<(usize, usize)>,
+    /// This worker's empty buffer, swapped for a block's full one under the
+    /// block's lock, so that the full one is written after the lock is
+    /// released.
+    spare: Option<Vec<u8>>,
+}
+
+impl EdgeAppendScratch {
+    /// Groups `edges` by block with a counting sort, filling `order` and
+    /// `runs`.
+    fn group(&mut self, edges: &[PreparedBlockedEdge], blocks: usize) {
+        if self.counts.len() < blocks {
+            self.counts.resize(blocks, 0);
+        }
+        self.runs.clear();
+        for edge in edges {
+            let count = &mut self.counts[edge.block];
+            if *count == 0 {
+                self.runs.push((edge.block, 0));
+            }
+            *count += 1;
+        }
+        // Each count becomes the start of its group...
+        let mut offset = 0;
+        for &(block, _) in &self.runs {
+            offset += std::mem::replace(&mut self.counts[block], offset);
+        }
+        self.order.clear();
+        self.order.resize(edges.len(), 0);
+        for (index, edge) in edges.iter().enumerate() {
+            let next = &mut self.counts[edge.block];
+            self.order[*next] = index;
+            *next += 1;
+        }
+        // ...and, once every edge is placed, its end, which goes to `runs`
+        // while the count goes back to zero.
+        for (block, end) in &mut self.runs {
+            *end = std::mem::take(&mut self.counts[*block]);
+        }
+    }
+}
+
+/// Full edge-matrix buffers on their way to the writer threads, and emptied
+/// ones on their way back to the workers.
+///
+/// Local contraction's workers all append to the same block buffers. Most
+/// edges have a φ endpoint, so every subgraph appends to all of the φ row's
+/// blocks, which once shared one container file (see `DEFAULT_PHI_EDGE_FILES`).
+/// A worker used to write a full buffer while holding its block's lock, so
+/// the other workers waited for that write, and for the file's own lock
+/// behind it. On the HPRC release 2 pangenome at k = 63 and 192 threads,
+/// workers spent 1,299 s waiting for the φ row's locks, against 21 s at 64
+/// threads. Now a worker swaps an empty buffer in under the lock and, once it
+/// is released, queues the full one in exchange for an emptied one. A slow
+/// write then holds up only its writer thread, and the workers only once the
+/// queue is full.
+///
+/// A worker that finds the queue full waits for a writer rather than write
+/// the buffer itself. Where storage throttles its writers, as a network
+/// filesystem does, the kernel pauses each writing thread, and a worker's own
+/// write was paused far longer than the queue stayed full.
+struct EdgeSpillQueue {
+    state: Mutex<EdgeSpillState>,
+    /// Wakes a writer when a buffer is queued or the queue closes.
+    queued: Condvar,
+    /// Wakes a worker when a buffer comes back, a writer fails or the queue
+    /// closes.
+    returned: Condvar,
+    /// How many buffers the queue makes. Once every one is queued or being
+    /// written, a worker waits for one to come back. A worker's spare is its
+    /// own, and an exchange trades one buffer for another, so these are the
+    /// buffers in flight.
+    capacity: usize,
+    buffer_bytes: usize,
+    written_buffers: AtomicU64,
+    written_bytes: AtomicU64,
+    write_nanos: AtomicU64,
+    wait_nanos: AtomicU64,
+}
+
+#[derive(Default)]
+struct EdgeSpillState {
+    full: VecDeque<(usize, Vec<u8>)>,
+    free: Vec<Vec<u8>>,
+    allocated: usize,
+    closed: bool,
+    failed: Option<SerialCollationError>,
+    peak_queued: usize,
+}
+
+/// A writer thread failed; its error is in the queue.
+struct EdgeSpillFailed;
+
+impl EdgeSpillQueue {
+    fn new(capacity: usize, buffer_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(EdgeSpillState::default()),
+            queued: Condvar::new(),
+            returned: Condvar::new(),
+            capacity: capacity.max(1),
+            buffer_bytes,
+            written_buffers: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(0),
+            write_nanos: AtomicU64::new(0),
+            wait_nanos: AtomicU64::new(0),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, EdgeSpillState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queues a worker's full buffer and returns an empty one in its place: a
+    /// returned one, or a new one while fewer than `capacity` have been made.
+    /// Otherwise waits until a writer returns one. Fails once a writer has
+    /// failed or the queue is closed, which leaves no writer to return one.
+    fn exchange(&self, block: usize, buffer: Vec<u8>) -> Result<Vec<u8>, EdgeSpillFailed> {
+        let mut state = self.lock();
+        if state.failed.is_some() || state.closed {
+            return Err(EdgeSpillFailed);
+        }
+        state.full.push_back((block, buffer));
+        state.peak_queued = state.peak_queued.max(state.full.len());
+        self.queued.notify_one();
+        let mut waited = None;
+        let empty = loop {
+            if let Some(empty) = state.free.pop() {
+                break Some(empty);
+            }
+            if state.allocated < self.capacity {
+                state.allocated += 1;
+                break None;
+            }
+            if state.failed.is_some() || state.closed {
+                return Err(EdgeSpillFailed);
+            }
+            waited.get_or_insert_with(Instant::now);
+            state = self
+                .returned
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        drop(state);
+        if let Some(started) = waited {
+            self.wait_nanos
+                .fetch_add(duration_nanos(started.elapsed()), Ordering::Relaxed);
+        }
+        Ok(empty.unwrap_or_else(|| Vec::with_capacity(self.buffer_bytes)))
+    }
+
+    /// Queues a block's last, partly filled buffer once the workers are done.
+    /// These are left out of the queue's peak, which describes the workers.
+    fn push_final(&self, block: usize, buffer: Vec<u8>) -> Result<(), EdgeSpillFailed> {
+        let mut state = self.lock();
+        if state.failed.is_some() || state.closed {
+            return Err(EdgeSpillFailed);
+        }
+        state.full.push_back((block, buffer));
+        drop(state);
+        self.queued.notify_one();
+        Ok(())
+    }
+
+    /// The next full buffer and whether a writer has failed, or `None` once
+    /// the queue is closed and empty.
+    fn next_full(&self) -> Option<(usize, Vec<u8>, bool)> {
+        let mut state = self.lock();
+        loop {
+            if let Some((block, buffer)) = state.full.pop_front() {
+                return Some((block, buffer, state.failed.is_some()));
+            }
+            if state.closed {
+                return None;
+            }
+            state = self
+                .queued
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Returns an emptied buffer for the workers. Beyond `capacity` free
+    /// buffers, which only the final partly filled ones can bring, it is
+    /// dropped instead, as no worker could take that many.
+    fn give_back(&self, buffer: Vec<u8>) {
+        let mut state = self.lock();
+        if state.free.len() < self.capacity {
+            state.free.push(buffer);
+        }
+        drop(state);
+        self.returned.notify_one();
+    }
+
+    fn record_write(&self, bytes: u64, elapsed: Duration) {
+        self.written_buffers.fetch_add(1, Ordering::Relaxed);
+        self.written_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.write_nanos
+            .fetch_add(duration_nanos(elapsed), Ordering::Relaxed);
+    }
+
+    fn fail(&self, err: SerialCollationError) {
+        self.lock().failed.get_or_insert(err);
+        self.returned.notify_all();
+    }
+
+    fn close(&self) {
+        self.lock().closed = true;
+        self.queued.notify_all();
+        self.returned.notify_all();
+    }
+
+    fn take_error(&self) -> Option<SerialCollationError> {
+        self.lock().failed.take()
+    }
+
+    /// The phase log's line on the writer threads.
+    fn report(&self, writers: usize) -> String {
+        format!(
+            "cuttlefish: local edge writers: {writers} thread(s) wrote {} buffer(s), {:.3} GB, in {:.3}s; workers waited {:.3}s for an empty buffer; at most {} queued",
+            self.written_buffers.load(Ordering::Relaxed),
+            self.written_bytes.load(Ordering::Relaxed) as f64 / 1e9,
+            self.write_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+            self.wait_nanos.load(Ordering::Relaxed) as f64 / 1e9,
+            self.lock().peak_queued,
+        )
+    }
+}
+
+/// Closes the writer threads' queue when dropped, so that they stop however
+/// the scope running them is left.
+struct CloseEdgeSpills<'a>(Option<&'a EdgeSpillQueue>);
+
+impl Drop for CloseEdgeSpills<'_> {
+    fn drop(&mut self) {
+        if let Some(queue) = self.0 {
+            queue.close();
+        }
+    }
+}
+
+#[inline]
+fn duration_nanos(elapsed: Duration) -> u64 {
+    elapsed.as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+/// Writer threads for local contraction's edge matrix: one per 16 workers,
+/// at least one and at most eight. `CF3_RS_LOCAL_EDGE_WRITERS` overrides the
+/// count; 0 leaves each worker to write its own full buffers, still outside
+/// the block's lock.
+fn local_edge_writer_count(workers: usize) -> usize {
+    static WRITERS: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    WRITERS
+        .get_or_init(|| {
+            std::env::var("CF3_RS_LOCAL_EDGE_WRITERS")
+                .ok()
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or_else(|| (workers / 16).clamp(1, 8))
+}
+
 impl<const K: usize> BlockedEdgeMatrix<K> {
     #[cfg(test)]
     /// Adds prepared edges whose unitig indices are already absolute. Used by the dual-writer test.
@@ -1532,6 +2056,16 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
     }
 
     fn create(dir: &Path, vertex_partitions: usize) -> Result<Self, SerialCollationError> {
+        Self::create_with_containers(dir, vertex_partitions, EdgeContainers::create)
+    }
+
+    /// `create`, with the files made by `containers`, given the directory and
+    /// the partition count; tests use it to choose the layout.
+    fn create_with_containers(
+        dir: &Path,
+        vertex_partitions: usize,
+        containers: impl FnOnce(&Path, usize) -> Result<EdgeContainers, SerialCollationError>,
+    ) -> Result<Self, SerialCollationError> {
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|source| SerialCollationError::Io {
                 path: dir.to_path_buf(),
@@ -1544,7 +2078,7 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
         })?;
         let partition_count = vertex_partitions + 1;
         let record_len = discontinuity_edge_record_len::<K>();
-        let containers = Arc::new(EdgeContainers::create(dir, partition_count)?);
+        let containers = Arc::new(containers(dir, partition_count)?);
         let mut blocks = Vec::with_capacity(partition_count * partition_count);
         blocks.resize_with(partition_count * partition_count, || BlockedEdgeBlock {
             record_len,
@@ -12950,6 +13484,11 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
     let mut sink_bucket_elapsed = Duration::default();
     let mut sink_color_elapsed = Duration::default();
     let mut sink_edge_elapsed = Duration::default();
+    let edge_writer_threads = if workers > 1 {
+        local_edge_writer_count(workers)
+    } else {
+        0
+    };
 
     if workers == 1 {
         let mut reusable_vertices = None;
@@ -13015,7 +13554,8 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
             sink_color_nanos: AtomicU64::new(0),
             sink_edge_nanos: AtomicU64::new(0),
             ranges: Mutex::new(Vec::with_capacity(groups.len())),
-            edge_writers: ConcurrentBlockedEdgeWriters::new(&edge_matrix),
+            edge_writers: ConcurrentBlockedEdgeWriters::new(&edge_matrix)
+                .with_spill_writers(workers, edge_writer_threads),
             color_repository: color_repository.as_ref(),
             color_runs: concurrent_color_runs.as_ref(),
             local_unitig_writers: local_unitig_writers.as_deref(),
@@ -13032,15 +13572,20 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
             marker: PhantomData,
         };
         let worker_result = std::thread::scope(|scope| {
+            let sink = &sink;
+            let close_spills = CloseEdgeSpills(sink.edge_writers.spills.as_ref());
+            let writer_handles = (0..edge_writer_threads)
+                .map(|_| scope.spawn(|| sink.edge_writers.run_spill_writer()))
+                .collect::<Vec<_>>();
             let mut handles = Vec::new();
             for worker_id in 0..workers {
                 let completed = Arc::clone(&completed);
                 let next_group = &next_group;
                 let groups = &groups;
-                let sink = &sink;
                 handles.push(scope.spawn(move || {
                     let mut reusable_vertices = None;
                     let mut buffers = LocalBuffers::default();
+                    let mut edge_scratch = EdgeAppendScratch::default();
                     // Each worker rotates through its own contiguous span of
                     // buckets, so no two workers ever share one.
                     let buckets_per_worker = (local_unitig_bucket_count / workers.max(1)).max(1);
@@ -13068,7 +13613,7 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
                             &mut buffers,
                         )
                         .and_then(|mut output| {
-                            sink.write(&mut output, bucket_id)?;
+                            sink.write(&mut output, bucket_id, &mut edge_scratch)?;
                             buffers.recycle(output);
                             Ok(())
                         });
@@ -13093,19 +13638,33 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
                     first_error = Some(err);
                 }
             }
+            let workers_done = Instant::now();
+            // The writer threads write the partly filled buffers too, in
+            // parallel, and stop once the queue is closed and empty.
+            if first_error.is_none() {
+                sink.edge_writers.queue_partial_buffers();
+            }
+            drop(close_spills);
+            for handle in writer_handles {
+                handle
+                    .join()
+                    .map_err(|_| DiscontinuityInputError::WorkerPanic)?;
+            }
 
             if let Some(err) = first_error {
                 Err(err)
             } else {
-                Ok(())
+                Ok(workers_done)
             }
         });
-        worker_result?;
-        let edge_finish_started = Instant::now();
+        if let Some(err) = sink.edge_writers.take_spill_error() {
+            return Err(serial_collation_to_input_error(err));
+        }
+        let workers_done = worker_result?;
         sink.edge_writers
             .finish_into(&mut edge_matrix)
             .map_err(serial_collation_to_input_error)?;
-        let edge_finish_elapsed = edge_finish_started.elapsed();
+        let edge_finish_elapsed = workers_done.elapsed();
         inputs.stats.weak_superkmers = sink.weak_superkmers.load(Ordering::Relaxed);
         inputs.stats.local_unitigs = sink.next_unitig.load(Ordering::Relaxed) as u64;
         trivial_unitigs = sink.trivial_unitigs.load(Ordering::Relaxed);
@@ -13129,6 +13688,9 @@ fn contract_local_subgraphs_into_external_inputs<const K: usize, C: ColorSlot>(
             "cuttlefish: local edge-writer finalization {:.3}s",
             edge_finish_elapsed.as_secs_f64()
         );
+        if let Some(spills) = &sink.edge_writers.spills {
+            eprintln!("{}", spills.report(edge_writer_threads));
+        }
         EDGE_BUFFER_LOCK_PROFILE.report("edge block buffers");
     }
 
@@ -13470,6 +14032,7 @@ impl<'a, const K: usize> ConcurrentLocalOutputSink<'a, K> {
         &self,
         output: &mut LocalContractionOutput<K>,
         unitig_bucket: u16,
+        edge_scratch: &mut EdgeAppendScratch,
     ) -> Result<(), DiscontinuityInputError> {
         let io_started = Instant::now();
         if !output.trivial_fasta.is_empty() {
@@ -13590,7 +14153,12 @@ impl<'a, const K: usize> ConcurrentLocalOutputSink<'a, K> {
 
         let edge_started = Instant::now();
         self.edge_writers
-            .add_prepared_edges::<K>(&mut output.matrix_edges, local_unitig_base, unitig_bucket)
+            .add_prepared_edges::<K>(
+                &output.matrix_edges,
+                local_unitig_base,
+                unitig_bucket,
+                edge_scratch,
+            )
             .map_err(serial_collation_to_input_error)?;
         if output_unitigs != 0 && !bucket_local {
             self.ranges
@@ -14968,5 +15536,459 @@ mod presence_slot_tests {
             ));
         }
         fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod local_edge_writer_tests {
+    use super::*;
+
+    const VERTEX_PARTITIONS: usize = 3;
+    const WORKERS: usize = 4;
+    const BATCHES: usize = 24;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "cf3-local-edge-writers-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        directory
+    }
+
+    /// An edge whose local unitig index is `local`, before rebasing.
+    fn edge(local: usize, salt: u128) -> DiscontinuityEdge<31> {
+        DiscontinuityEdge {
+            first: MatrixEndpoint::Vertex(DiscontinuityEndpoint {
+                vertex: Kmer::from_bits(salt * 7 + local as u128 + 1),
+                side: Side::Back,
+            }),
+            second: MatrixEndpoint::Vertex(DiscontinuityEndpoint {
+                vertex: Kmer::from_bits(salt * 11 + local as u128 + 2),
+                side: Side::Front,
+            }),
+            weight: 1,
+            unitig_bucket: 0,
+            unitig_index: local,
+            unitig_exit_side: Side::Front,
+            phantom_unitig: None,
+            swapped: false,
+        }
+    }
+
+    /// One worker's subgraph: most edges in the φ row, as in real data, and
+    /// one block that gets far more than a buffer, so a single call has to
+    /// hand off several full buffers for it.
+    fn batch(worker: usize, round: usize, partition_count: usize) -> Vec<PreparedBlockedEdge> {
+        let salt = (worker * BATCHES + round) as u128 * 1_000_003;
+        let mut blocks = Vec::new();
+        for local in 0..97usize {
+            let block = match local % 5 {
+                0..=2 => 1 + local % (partition_count - 1),
+                3 => partition_count + 1 + local % 3,
+                _ => (1 + local % (partition_count - 1)) * (partition_count + 1),
+            };
+            blocks.push(block);
+        }
+        blocks.extend(std::iter::repeat_n(2 * partition_count + 3, 40));
+        blocks
+            .into_iter()
+            .enumerate()
+            .map(|(local, block)| PreparedBlockedEdge {
+                block,
+                bytes: encode_discontinuity_edge(&edge(local, salt)),
+                phi: block < partition_count,
+                diagonal: block / partition_count == block % partition_count,
+            })
+            .collect()
+    }
+
+    /// Every edge of every batch, rebased the way the writers rebase them.
+    fn expected(partition_count: usize) -> Vec<(usize, DiscontinuityEdge<31>)> {
+        let mut expected = Vec::new();
+        for worker in 0..WORKERS {
+            for round in 0..BATCHES {
+                let salt = (worker * BATCHES + round) as u128 * 1_000_003;
+                let base = (worker * BATCHES + round) * 1000;
+                for prepared in batch(worker, round, partition_count) {
+                    let local = decode_discontinuity_edge::<31>(&prepared.bytes[..24]).unitig_index;
+                    expected.push((
+                        prepared.block,
+                        DiscontinuityEdge {
+                            unitig_index: base + local,
+                            unitig_bucket: 1 + worker as u16,
+                            ..edge(local, salt)
+                        },
+                    ));
+                }
+            }
+        }
+        expected.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
+        expected
+    }
+
+    /// A matrix of `VERTEX_PARTITIONS` partitions in row files, with the φ
+    /// row split into `phi_files` column groups.
+    fn matrix_with_phi_files(directory: &Path, phi_files: usize) -> BlockedEdgeMatrix<31> {
+        BlockedEdgeMatrix::<31>::create_with_containers(
+            directory,
+            VERTEX_PARTITIONS,
+            |dir, partition_count| {
+                let plan = EdgeContainerPlan::new(
+                    partition_count,
+                    EdgeContainerAxis::Row,
+                    1 << 20,
+                    phi_files,
+                );
+                EdgeContainers::create_with(dir, partition_count, EdgeContainerAxis::Row, plan)
+            },
+        )
+        .unwrap()
+    }
+
+    /// Runs `WORKERS` threads appending through `writers` writer threads, with
+    /// buffers of `buffer_records` records and the φ row in `phi_files`
+    /// files, then reads every block back. With `late_writers`, the writer
+    /// threads start only once a worker is waiting on a full queue. Returns
+    /// how many buffers the writer threads wrote and how long, in
+    /// nanoseconds, the workers waited for an empty one.
+    fn append_and_read(
+        writers: usize,
+        buffer_records: usize,
+        late_writers: bool,
+        phi_files: usize,
+    ) -> (u64, u64) {
+        let directory = scratch_dir(&format!(
+            "w{writers}-r{buffer_records}-l{late_writers}-p{phi_files}"
+        ));
+        let mut matrix = matrix_with_phi_files(&directory, phi_files);
+        let partition_count = matrix.partition_count();
+        assert_eq!(matrix.containers.phi_groups, phi_files);
+        assert_eq!(
+            fs::read_dir(&directory).unwrap().count(),
+            partition_count + phi_files - 1
+        );
+        let record_len = discontinuity_edge_record_len::<31>();
+        let mut appenders = ConcurrentBlockedEdgeWriters::new(&matrix);
+        appenders.buffer_bytes = buffer_records * record_len;
+        let appenders = appenders.with_spill_writers(WORKERS, writers);
+        assert_eq!(appenders.spills.is_some(), writers > 0);
+
+        std::thread::scope(|scope| {
+            let appenders = &appenders;
+            let close = CloseEdgeSpills(appenders.spills.as_ref());
+            let spawn_writers = || {
+                (0..writers)
+                    .map(|_| scope.spawn(|| appenders.run_spill_writer()))
+                    .collect::<Vec<_>>()
+            };
+            let mut writer_handles = if late_writers {
+                Vec::new()
+            } else {
+                spawn_writers()
+            };
+            let workers = (0..WORKERS)
+                .map(|worker| {
+                    scope.spawn(move || {
+                        let mut scratch = EdgeAppendScratch::default();
+                        for round in 0..BATCHES {
+                            let edges = batch(worker, round, partition_count);
+                            let base = (worker * BATCHES + round) * 1000;
+                            appenders
+                                .add_prepared_edges::<31>(
+                                    &edges,
+                                    base,
+                                    1 + worker as u16,
+                                    &mut scratch,
+                                )
+                                .unwrap();
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            if late_writers {
+                // A worker has queued a buffer beyond the queue's capacity
+                // only once every buffer is queued and it is waiting for one.
+                let spills = appenders.spills.as_ref().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while spills.lock().full.len() <= spills.capacity {
+                    assert!(Instant::now() < deadline, "the queue never filled");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                writer_handles = spawn_writers();
+            }
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            appenders.queue_partial_buffers();
+            drop(close);
+            for writer in writer_handles {
+                writer.join().unwrap();
+            }
+        });
+        assert!(appenders.take_spill_error().is_none());
+        let mut written = (0, 0);
+        if let Some(spills) = &appenders.spills {
+            written = (
+                spills.written_buffers.load(Ordering::Relaxed),
+                spills.wait_nanos.load(Ordering::Relaxed),
+            );
+            assert!(written.0 > 0);
+            let state = spills.lock();
+            assert!(state.full.is_empty());
+            assert!(state.allocated <= spills.capacity);
+            assert!(state.free.len() <= spills.capacity);
+        }
+        appenders.finish_into(&mut matrix).unwrap();
+
+        let expected = expected(partition_count);
+        let mut read_back = Vec::new();
+        for row in 0..partition_count {
+            for col in row..partition_count {
+                let block = matrix.block_index(row, col);
+                assert!(matrix.blocks[block].buffer.is_empty() || writers == 0);
+                let extent_bytes = matrix.blocks[block]
+                    .extents
+                    .iter()
+                    .map(|extent| extent.len as usize)
+                    .sum::<usize>();
+                assert_eq!(
+                    extent_bytes + matrix.blocks[block].buffer.len(),
+                    matrix.blocks[block].edges * record_len,
+                    "block {block}: extent bytes and edge count must agree",
+                );
+                read_back.extend(
+                    matrix
+                        .read_flushed_block(row, col)
+                        .unwrap()
+                        .into_iter()
+                        .map(|edge| (block, edge)),
+                );
+            }
+        }
+        read_back.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
+        assert_eq!(read_back.len(), expected.len());
+        assert!(read_back == expected, "edges differ after the round trip");
+
+        // Each of the φ row's files took its own column group's edges, and a
+        // pass over the whole row, which plans each file on its own, reads
+        // them all back.
+        let phi_blocks = (1..partition_count)
+            .map(|col| (col, matrix.blocks[col].extents.as_slice()))
+            .collect::<Vec<_>>();
+        let mut phi_files_used = phi_blocks
+            .iter()
+            .filter(|(_, extents)| !extents.is_empty())
+            .map(|(block, _)| matrix.containers.container_index(*block))
+            .collect::<Vec<_>>();
+        phi_files_used.sort_unstable();
+        phi_files_used.dedup();
+        assert_eq!(phi_files_used.len(), phi_files);
+        let pass = matrix.containers.read_pass(&phi_blocks).unwrap();
+        let phi_blocks = &phi_blocks;
+        let mut phi_read = pass
+            .extents()
+            .flat_map(|(slot, bytes)| {
+                bytes.chunks_exact(record_len).map(move |encoded| {
+                    (phi_blocks[slot].0, decode_discontinuity_edge::<31>(encoded))
+                })
+            })
+            .chain((1..partition_count).flat_map(|col| {
+                matrix.blocks[col]
+                    .buffer
+                    .chunks_exact(record_len)
+                    .map(move |encoded| (col, decode_discontinuity_edge::<31>(encoded)))
+            }))
+            .collect::<Vec<_>>();
+        phi_read.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
+        assert!(
+            phi_read
+                == expected
+                    .iter()
+                    .filter(|(block, _)| *block < partition_count)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            "the φ row differs when read as a pass"
+        );
+        assert_eq!(matrix.stats.edges, expected.len() as u64);
+        assert_eq!(
+            matrix.stats.phi_edges,
+            expected
+                .iter()
+                .filter(|(block, _)| *block < partition_count)
+                .count() as u64
+        );
+        assert_eq!(
+            matrix.stats.diagonal_edges,
+            expected
+                .iter()
+                .filter(|(block, _)| block / partition_count == block % partition_count)
+                .count() as u64
+        );
+        fs::remove_dir_all(&directory).unwrap();
+        written
+    }
+
+    /// The φ row in one file, in two column groups, and with each of its
+    /// three blocks in a file of its own.
+    const PHI_FILES: [usize; 3] = [1, 2, 3];
+
+    #[test]
+    fn writer_threads_write_every_edge_once() {
+        for phi_files in PHI_FILES {
+            // Small buffers, so every worker swaps and hands off many times,
+            // and the block given 40 edges per call overflows its buffer
+            // twice within one hold.
+            append_and_read(2, 16, false, phi_files);
+            append_and_read(1, 7, false, phi_files);
+            // The production buffer size: only the final partial buffers
+            // spill.
+            append_and_read(2, BLOCKED_EDGE_WRITE_BUFFER_BYTES / 24, false, phi_files);
+        }
+    }
+
+    #[test]
+    fn workers_wait_for_the_writers_when_the_queue_is_full() {
+        for phi_files in PHI_FILES {
+            // With the writers held back until the queue is full, the
+            // workers wait for them, and every edge still arrives once.
+            let (written, waited) = append_and_read(2, 16, true, phi_files);
+            assert!(
+                written > 0 && waited > 0,
+                "writers wrote {written} buffer(s), workers waited {waited} ns"
+            );
+        }
+    }
+
+    #[test]
+    fn workers_write_their_own_buffers_without_writer_threads() {
+        for phi_files in PHI_FILES {
+            append_and_read(0, 16, false, phi_files);
+            append_and_read(0, BLOCKED_EDGE_WRITE_BUFFER_BYTES / 24, false, phi_files);
+        }
+    }
+
+    #[test]
+    fn the_phi_row_splits_by_column_group_within_the_descriptor_budget() {
+        let plan = |partitions, axis, budget, phi_files| {
+            let plan = EdgeContainerPlan::new(partitions, axis, budget, phi_files);
+            (plan.axis_files, plan.phi_groups, plan.files())
+        };
+        let row = EdgeContainerAxis::Row;
+        // The build's 128 vertex partitions and φ.
+        let partitions = DEFAULT_VERTEX_PARTITIONS + 1;
+        assert_eq!(plan(partitions, row, 1 << 20, 8), (129, 8, 136));
+        assert_eq!(plan(partitions, row, usize::MAX, 8), (129, 8, 136));
+        assert_eq!(plan(partitions, row, 136, 8), (129, 8, 136));
+        // Every row gets a file of its own first; the φ row then takes what
+        // is left, and is not split when rows have to share.
+        assert_eq!(plan(partitions, row, 132, 8), (129, 4, 132));
+        assert_eq!(plan(partitions, row, 129, 8), (129, 1, 129));
+        assert_eq!(plan(partitions, row, 64, 8), (64, 1, 64));
+        assert_eq!(plan(partitions, row, 0, 8), (1, 1, 1));
+        // Never more groups than the φ row has blocks; one keeps one file.
+        assert_eq!(plan(4, row, 1 << 20, 8), (4, 3, 6));
+        assert_eq!(plan(partitions, row, 1 << 20, 1), (129, 1, 129));
+        assert_eq!(plan(1, row, 1 << 20, 8), (1, 1, 1));
+        // Under the column axis the φ row already lies in every column's file.
+        assert_eq!(
+            plan(partitions, EdgeContainerAxis::Column, 1 << 20, 8),
+            (129, 1, 129)
+        );
+
+        // At the build's shape, each group is 16 adjacent columns in a file
+        // of its own, the first in the φ row's own file, and every other row
+        // keeps its file.
+        let directory = scratch_dir("phi-groups");
+        fs::create_dir_all(&directory).unwrap();
+        let containers = EdgeContainers::create_with(
+            &directory,
+            partitions,
+            row,
+            EdgeContainerPlan::new(partitions, row, 1 << 20, 8),
+        )
+        .unwrap();
+        let mut names = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        assert_eq!(names.len(), 136);
+        assert_eq!(
+            &names[..8],
+            [
+                "00000-01.edge",
+                "00000-02.edge",
+                "00000-03.edge",
+                "00000-04.edge",
+                "00000-05.edge",
+                "00000-06.edge",
+                "00000-07.edge",
+                "00000.edge"
+            ]
+        );
+        assert_eq!(names[135], "00128.edge");
+        for col in 1..partitions {
+            let group = (col - 1) / 16;
+            let file = if group == 0 {
+                0
+            } else {
+                partitions + group - 1
+            };
+            assert_eq!(containers.container_index(col), file, "φ column {col}");
+            assert_eq!(containers.path_for(col), containers.files[file].path);
+        }
+        for row in 1..partitions {
+            for col in row..partitions {
+                assert_eq!(containers.container_index(row * partitions + col), row);
+            }
+        }
+        drop(containers);
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn grouping_by_block_keeps_every_edge_and_resets_its_counts() {
+        let mut scratch = EdgeAppendScratch::default();
+        for round in 0..3usize {
+            let blocks = (0..500usize)
+                .map(|index| (index * 7919 + round * 31) % 37 % (5 + round * 9))
+                .collect::<Vec<_>>();
+            let edges = blocks
+                .iter()
+                .map(|&block| PreparedBlockedEdge {
+                    block,
+                    bytes: [0; 74],
+                    phi: false,
+                    diagonal: false,
+                })
+                .collect::<Vec<_>>();
+            scratch.group(&edges, 64);
+            assert!(scratch.counts.iter().all(|&count| count == 0));
+            let mut start = 0;
+            let mut seen = vec![false; edges.len()];
+            let mut first_seen = Vec::new();
+            for &(block, end) in &scratch.runs {
+                assert!(end > start);
+                for &index in &scratch.order[start..end] {
+                    assert_eq!(blocks[index], block);
+                    assert!(!std::mem::replace(&mut seen[index], true));
+                }
+                // Within a group, edges keep their order.
+                assert!(scratch.order[start..end].windows(2).all(|w| w[0] < w[1]));
+                first_seen.push(block);
+                start = end;
+            }
+            assert_eq!(start, edges.len());
+            assert!(seen.into_iter().all(|placed| placed));
+            let mut expected_order = Vec::new();
+            for &block in &blocks {
+                if !expected_order.contains(&block) {
+                    expected_order.push(block);
+                }
+            }
+            assert_eq!(first_seen, expected_order, "groups follow first appearance");
+        }
     }
 }

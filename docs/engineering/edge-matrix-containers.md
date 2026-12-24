@@ -161,3 +161,34 @@ Two implementation notes worth keeping:
 - Extents that land adjacently coalesce at append time, so a block that flushes
   twice with nothing interleaved is read back in one call. This matters most to
   the disfavoured axis, whose reads are per-block.
+
+## The φ row, split by column group
+
+One file per row made the φ row's file the one place where local
+contraction's writes serialize. The φ row holds every edge with a φ
+endpoint, which in a pangenome is most of them (63% for a 15 Gbp pangenome
+at k = 63), and a buffered write takes the file's inode lock, so writer
+threads that write the rest of the matrix in parallel queue on that file.
+
+So the φ row alone is split, into groups of adjacent columns, each with a
+file of its own: up to eight, `00000.edge` for the first group and
+`00000-01.edge` onwards for the others. The split comes after the rows: only
+once every row has its own file within the descriptor budget, and only up to
+what the budget has left.
+
+Splitting by column keeps every block in one file. `BlockExtent` keeps its
+shape, a block's file is still a function of its index, and the readers did
+not change: contraction reads one φ block per column, and expansion reads
+each partition's φ block on its own and streams its row as before. Splitting
+by writer thread would have given each writer a file to itself, but it
+would scatter each block over several files, and every extent would have to
+name its file.
+
+`EdgeContainers` gains `axis_files`, the rows' (or columns') files, and
+`phi_groups`, the φ row's column groups; `container_index` sends the φ
+block of a column in group g ≥ 1 to file `axis_files + g - 1`.
+
+With the work directory on NFS, local contraction at 192 threads took 43%
+less time with the split. On local NVMe and SSD it changed little: the
+writers' time fell by 40–70% there too, but the phase is bound elsewhere.
+Measurements are in [performance-record.md](performance-record.md).

@@ -107,9 +107,14 @@
   6.8–7.3 s and 8.8–9.1 s, against 14.2–14.3 s and 37.5–37.8 s, with the work
   directory on local NVMe, and 15.0–17.3 s and 62.3–79.6 s, against
   33.0–36.1 s and 96.7–106.9 s, on NFS. A new log line sums the expansion
-  edge pass's reads, appends and path-record writes over its threads. The
-  tables, the edge matrix and the file formats are unchanged. Full builds
-  give the same 185,222,150 unitigs, and colored builds the same color sets.
+  edge pass's reads, appends and path-record writes over its threads.
+  Expansion also keeps each partition's path-info file open until the
+  partition loads it, where it opened the file for each of about 53,000
+  appends, if the descriptor limit leaves room. On NFS at 192 threads that
+  took expansion from 53.2–56.9 s to 30.0–34.2 s; on local storage it took
+  as long, or at 192 threads on the shared host 0.8–3.6 s less. The tables,
+  the edge matrix and the file formats are unchanged. Full builds give the
+  same 185,222,150 unitigs, and colored builds the same color sets.
   Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a

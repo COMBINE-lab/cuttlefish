@@ -4197,8 +4197,10 @@ writer, below). The edge passes of its runs:
 Worker time is the pass's wall time times its threads.
 
 - Each build appended 6.2 GB of inferred path-info in about 53,150 appends.
-  Every read of a row block that infers path-info for a later partition
-  opens that partition's file, appends to it and closes it, as develop did.
+  In these builds, as in develop, every read of a row block that infers
+  path-info for a later partition opened that partition's file, appended to
+  it and closed it. Expansion now keeps the files open; see "Path-info files
+  kept open", below.
 - On NFS the opens took 71–74% of the pass's worker time, 106–128 ms each on
   average, while writing the same 6.2 GB took 13.5–18.7 s. On local storage
   the opens took about 1 s in all.
@@ -4221,6 +4223,74 @@ Local contraction sets the build's peak. Expansion's figure includes its
 shared host peaked at 29.0–29.1 GiB uncolored and 40.9–41.9 GiB colored,
 both in local contraction.
 
+### Path-info files kept open
+
+Expansion now opens each partition's path-info file once, when the phase
+starts, and keeps it open until the partition loads it. An append reserves
+its range by adding to the file's atomic end and writes there, as the edge
+matrix's containers do, and the partition loads through the same handle, up
+to that end, without opening the file again or asking for its length. The
+loaded file is then closed on a thread of its own, since on NFS a close
+waits until the file's writes reach the server. If fewer descriptors are free
+than the 128 files, the path-record writers and a margin of 64, each append
+opens its file as before. The log says which:
+
+```text
+cuttlefish: expansion keeps its 128 path-info file(s) open, opened in 0.010s
+cuttlefish: expansion closed its 128 path-info file(s) on background threads, 0.001s summed; waited 0.001s after the last partition
+```
+
+or "descriptor budget leaves … free, short of the … needed to keep
+expansion's 128 path-info file(s) open; each append opens its file".
+
+Builds with the files opened per append, as before, and kept open ran
+interleaved rounds, every run stopped once expansion completed: three rounds
+each at 64 and 192 threads on the shared host's SSD, the order rotating by
+round, and on the node, at 192 threads, two rounds on NVMe and three on NFS,
+alternating which build went first. The appends' time is summed over the
+edge pass's workers.
+
+| Storage | Threads | Files | Expansion | Path-info load | Edge pass | Appends |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| SSD, shared host | 64 | opened per append | 13.86–15.14 s | 4.97–5.30 s | 7.01–7.73 s | 13.5–14.6 s |
+| SSD, shared host | 64 | kept open | 13.66–15.14 s | 5.06–5.75 s | 6.78–7.71 s | 12.1–13.0 s |
+| SSD, shared host | 192 | opened per append | 15.58–16.05 s | 6.00–6.33 s | 7.21–7.64 s | 26.8–33.0 s |
+| SSD, shared host | 192 | kept open | 11.95–14.91 s | 4.41–5.91 s | 5.57–6.96 s | 25.0–29.1 s |
+| NVMe, node | 192 | opened per append | 9.17–9.47 s | 2.88–3.01 s | 4.57–4.82 s | 7.1 s |
+| NVMe, node | 192 | kept open | 9.09–9.28 s | 2.80–3.02 s | 4.57–4.65 s | 6.4–7.3 s |
+| NFS, node | 192 | opened per append | 53.23–56.91 s | 9.88–10.59 s | 36.51–39.77 s | 5,179–5,750 s |
+| NFS, node | 192 | kept open | 30.02–34.21 s | 7.60–7.97 s | 14.38–18.46 s | 31–53 s |
+
+- **NFS.** Expansion was 22.5–23.2 s faster in every round, and its edge
+  pass took 14.4–18.5 s, against 36.5–39.8 s. The appends took 31–53 s of
+  worker time, all of it writing, against 5,179–5,750 s, of which opening
+  files took 4,988–5,551 s. The path-info loads spent 2.5–2.8 s per worker
+  reading, against 4.5–5.2 s, now that they read through the handle the
+  appends wrote with rather than a new open. Opening the 128 files at the
+  start took 0.05–1.2 s. Closing them took 7.0–7.1 s on their own threads,
+  and expansion waited 0.01–0.04 s for the last of them.
+- **With the opens gone, the NFS pass waits on reads.** Its block reads took
+  715–820 s of worker time, against 107–112 s, and handing path records to
+  their writers 316–381 s, against 105–181 s: the same bytes, in less than
+  half the time.
+- **Local storage.** At 64 threads on the shared host, and at 192 on the
+  node's NVMe, expansion took as long as before: the difference was −0.5,
+  −0.2 and +0.9 s in the three rounds on the shared host, and under 0.2 s on
+  NVMe. At 192 threads on the shared host it was faster in every round, by
+  0.8–3.6 s, in both the path-info loads and the edge pass, though the opens
+  had taken only 2.1–2.3 s of worker time there; what else changed is not
+  measured.
+- **Memory.** Each round's peak moved by −0.5 to +0.6 GiB between the two
+  builds, and local contraction still set it.
+- **Graph.** Full builds at 64 threads on the shared host gave the same
+  graph as 3.1.0 and develop: all 185,222,150 strand-normalized unitigs
+  matched, uncolored and colored, and the colored build had develop's
+  34,512,347 distinct color sets. Every timed run reported the same
+  334,784,448 path-info edge records, with none unresolved. Under CI's
+  descriptor limits on Linux, a hard limit of 256 left 223 descriptors free,
+  one short of the 224 needed, so each append opened its file, and a hard
+  limit of 384 kept the files open; both built the expected graph.
+
 ### Left as it was
 
 - **The compressed diagonal's walk** stays on one thread, since each chain
@@ -4241,8 +4311,7 @@ both in local contraction.
   start, and took 6.2–6.4 s of expansion's 13.5–14.3 s at 64 threads on the
   shared host. Loading the next partition beside the current one's edges
   would need a second table, of 470 MB at k = 63.
-- **Inferred path-info is appended one read at a time.** About 53,150 opens,
-  appends and closes per build, which on NFS took most of the edge pass's
-  worker time.
+- **The path-record writers' files** are flushed and closed after the last
+  partition, which took 4.8–6.4 s on NFS and under 0.1 s on NVMe.
 - **Discontinuity contraction** still writes the edges it appends under the
   block's lock.

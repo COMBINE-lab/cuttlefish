@@ -1220,7 +1220,7 @@ enum ExpansionBlock {
 /// What every expansion read task of a partition shares.
 struct ExpansionEmitContext<'a, 'w, const K: usize> {
     map: &'a ExpansionPathInfoTable<K>,
-    vertex_path_info_dir: &'a Path,
+    path_info_files: &'a VertexPathInfoFiles,
     edge_writers: &'a ConcurrentStitchedCoordWriters<'w>,
     ranges: &'a [ExternalLocalUnitigRange],
     range_index: &'a ExternalRangeIndex,
@@ -1236,7 +1236,8 @@ struct ExpansionIoTimes {
     /// Reading the tasks' bytes from the edge matrix's files.
     block_reads: AtomicU64,
     /// Opening, writing and closing later partitions' path-info files, to
-    /// append the path-info a row task inferred.
+    /// append the path-info a row task inferred. A file kept open is only
+    /// written.
     append_opens: AtomicU64,
     append_writes: AtomicU64,
     append_closes: AtomicU64,
@@ -4565,30 +4566,9 @@ impl SerialDiscontinuityExpander {
         if let ExpansionBlock::Row(col) = task.tag
             && !vertex_records.is_empty()
         {
-            let io = context.io;
-            let path = vertex_path_info_bucket_path(context.vertex_path_info_dir, col);
-            let started = Instant::now();
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: path.clone(),
-                    source,
-                })?;
-            let opened = Instant::now();
-            file.write_all(vertex_records)
-                .map_err(|source| SerialCollationError::Io { path, source })?;
-            let written = Instant::now();
-            // Timed on its own: on NFS, a close waits for the file's writes
-            // to reach the server.
-            drop(file);
-            ExpansionIoTimes::add(&io.append_opens, opened.duration_since(started));
-            ExpansionIoTimes::add(&io.append_writes, written.duration_since(opened));
-            ExpansionIoTimes::add(&io.append_closes, written.elapsed());
-            io.appends.fetch_add(1, Ordering::Relaxed);
-            io.appended_bytes
-                .fetch_add(vertex_records.len() as u64, Ordering::Relaxed);
+            context
+                .path_info_files
+                .append(col, vertex_records, context.io)?;
         }
         let started = Instant::now();
         for bucket_id in used_path_buckets.drain(..) {
@@ -4632,9 +4612,6 @@ impl SerialDiscontinuityExpander {
             .map_err(|_| SerialCollationError::WorkerPanic)?;
 
         let partition_count = contraction.vertex_partitions + 1;
-        let vertex_path_info_dir = contraction.meta_vertex_dir.clone();
-        let mut vertex_writers =
-            VertexPathInfoBucketWriters::<K>::open_existing(&vertex_path_info_dir, partition_count);
         let meta_vertices_per_partition = &contraction.meta_vertices_per_partition;
         let seed_vertices = contraction.meta_vertex_count;
 
@@ -4650,6 +4627,13 @@ impl SerialDiscontinuityExpander {
         })?;
         let edge_writers =
             ConcurrentStitchedCoordWriters::new(&edge_path_info_dir, bucket_count, threads);
+        let mut path_info_files = VertexPathInfoFiles::for_expansion(
+            &contraction.meta_vertex_dir,
+            partition_count,
+            bucket_count,
+            &expansion_pool,
+        )?;
+        let mut path_info_closer = BackgroundFileCloser::default();
         let range_index = ExternalRangeIndex::new(ranges);
         let mut phantom_records = Vec::new();
         let mut unresolved_edges = 0u64;
@@ -4680,16 +4664,6 @@ impl SerialDiscontinuityExpander {
         let mut compressed_diagonal_elapsed = Duration::default();
         let mut edge_pass_elapsed = Duration::default();
         let io_times = ExpansionIoTimes::default();
-        let context = ExpansionEmitContext {
-            map: &map,
-            vertex_path_info_dir: &vertex_path_info_dir,
-            edge_writers: &edge_writers,
-            ranges,
-            range_index: &range_index,
-            ranges_per_bucket,
-            error_path,
-            io: &io_times,
-        };
         let expansion_work_started = Instant::now();
 
         // Indexes several per-partition arrays and drives the matrix by
@@ -4699,13 +4673,12 @@ impl SerialDiscontinuityExpander {
             let phase_started = Instant::now();
             map.clear();
             path_info_clear_elapsed += phase_started.elapsed();
-            vertex_writers.flush_bucket(partition)?;
-            read_vertex_path_info_bucket_into::<K>(
-                &vertex_path_info_dir,
+            path_info_files.load_into::<K>(
                 partition,
                 error_path,
                 &map,
                 &expansion_pool,
+                &mut path_info_closer,
                 &mut path_info_read_elapsed,
                 &mut path_info_insert_elapsed,
             )?;
@@ -4750,6 +4723,16 @@ impl SerialDiscontinuityExpander {
             compressed_diagonal_elapsed += phase_started.elapsed();
 
             let phase_started = Instant::now();
+            let context = ExpansionEmitContext {
+                map: &map,
+                path_info_files: &path_info_files,
+                edge_writers: &edge_writers,
+                ranges,
+                range_index: &range_index,
+                ranges_per_bucket,
+                error_path,
+                io: &io_times,
+            };
             let ((local_phantoms, local_unresolved, local_inferred, local_edge_infos), planning) =
                 Self::expand_partition_edges(matrix, partition, &context, &expansion_pool)?;
             read_planning_elapsed += planning;
@@ -4760,7 +4743,19 @@ impl SerialDiscontinuityExpander {
             edge_pass_elapsed += phase_started.elapsed();
         }
 
-        drop(vertex_writers);
+        // Every partition has loaded its file, so none is open but those still
+        // closing.
+        drop(path_info_files);
+        let closes_started = Instant::now();
+        let (closed_files, close_time) = path_info_closer.finish();
+        if closed_files > 0 {
+            eprintln!(
+                "cuttlefish: expansion closed its {} path-info file(s) on background threads, {:.3}s summed; waited {:.3}s after the last partition",
+                closed_files,
+                close_time.as_secs_f64(),
+                closes_started.elapsed().as_secs_f64(),
+            );
+        }
         eprintln!(
             "cuttlefish: blocked expansion detail: read planning {:.3}s, propagation/emission {:.3}s",
             read_planning_elapsed.as_secs_f64(),
@@ -7130,51 +7125,141 @@ fn compact_rank_and_flags(rank: u64, flags: u64) -> u32 {
     u32::try_from((rank << 2) | flags).expect("vertex path rank fits in 30 bits")
 }
 
-struct VertexPathInfoBucketWriters<const K: usize> {
-    dir: PathBuf,
-    writers: Vec<Option<BufWriter<File>>>,
-    buffers: Vec<Vec<u8>>,
-    phantom: PhantomData<[(); K]>,
+/// Descriptors expansion leaves free beyond its path-info files and
+/// path-record writers, for whatever else the process opens meanwhile.
+const PATH_INFO_SPARE_DESCRIPTORS: usize = 64;
+
+/// Descriptors expansion needs to keep its path-info files open: the files,
+/// the path-record writers it opens as their buckets first fill, and a spare
+/// margin.
+fn path_info_descriptors_needed(path_info_files: usize, path_record_writers: usize) -> usize {
+    path_info_files
+        .saturating_add(path_record_writers)
+        .saturating_add(PATH_INFO_SPARE_DESCRIPTORS)
 }
 
-impl<const K: usize> VertexPathInfoBucketWriters<K> {
-    fn open_existing(dir: &Path, bucket_count: usize) -> Self {
-        let mut writers = Vec::with_capacity(bucket_count);
-        writers.resize_with(bucket_count, || None);
-        let mut buffers = Vec::with_capacity(bucket_count);
-        buffers.resize_with(bucket_count, Vec::new);
-        Self {
+/// The partitions' path-info files during expansion. A row task appends the
+/// path-info it infers for a later partition to that partition's file, and
+/// each partition loads its file at its turn.
+///
+/// When the descriptor budget allows, every file is opened once, at the
+/// start: an append reserves its range with the file's atomic end and writes
+/// there, as the edge matrix's containers do, and the partition loads through
+/// the same handle, with the end as the file's length. Otherwise each append
+/// opens the file, appends to it and closes it, and each load opens it. On
+/// NFS, opening a file that other threads are appending to is slow: the
+/// per-append opens took most of the edge pass's worker time there.
+struct VertexPathInfoFiles {
+    dir: PathBuf,
+    /// Indexed by partition. `None` once the partition has loaded its file,
+    /// and for every partition when appends open the file each time.
+    open: Vec<Option<OpenVertexPathInfoFile>>,
+}
+
+struct OpenVertexPathInfoFile {
+    path: PathBuf,
+    file: File,
+    /// The file's length so far: where the next append lands.
+    end: AtomicU64,
+}
+
+impl VertexPathInfoFiles {
+    /// Keeps partitions `1..partition_count`'s files open if the descriptors
+    /// left allow it, and logs whether they do.
+    fn for_expansion(
+        dir: &Path,
+        partition_count: usize,
+        path_record_writers: usize,
+        pool: &ThreadPool,
+    ) -> Result<Self, SerialCollationError> {
+        let files = partition_count.saturating_sub(1);
+        let free = open_file_limit().saturating_sub(current_open_file_count());
+        let needed = path_info_descriptors_needed(files, path_record_writers);
+        let keep_open = free >= needed;
+        let started = Instant::now();
+        let opened = Self::open(dir, partition_count, keep_open, pool)?;
+        if keep_open {
+            eprintln!(
+                "cuttlefish: expansion keeps its {files} path-info file(s) open, opened in {:.3}s",
+                started.elapsed().as_secs_f64()
+            );
+        } else {
+            eprintln!(
+                "cuttlefish: descriptor budget leaves {free} free, short of the {needed} needed to keep expansion's {files} path-info file(s) open; each append opens its file"
+            );
+        }
+        Ok(opened)
+    }
+
+    /// Opens partitions `1..partition_count`'s files on `pool` if
+    /// `keep_open`, creating those contraction wrote no meta-vertices to;
+    /// otherwise opens none.
+    fn open(
+        dir: &Path,
+        partition_count: usize,
+        keep_open: bool,
+        pool: &ThreadPool,
+    ) -> Result<Self, SerialCollationError> {
+        let mut open = Vec::with_capacity(partition_count);
+        open.resize_with(partition_count, || None);
+        if keep_open {
+            let files = pool.install(|| {
+                (1..partition_count)
+                    .into_par_iter()
+                    .map(|partition| {
+                        let path = vertex_path_info_bucket_path(dir, partition);
+                        let io_error = |source| SerialCollationError::Io {
+                            path: path.clone(),
+                            source,
+                        };
+                        // Not truncated: it holds the partition's meta-vertices.
+                        let file = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&path)
+                            .map_err(io_error)?;
+                        let end = file.metadata().map_err(io_error)?.len();
+                        Ok(OpenVertexPathInfoFile {
+                            path,
+                            file,
+                            end: AtomicU64::new(end),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, SerialCollationError>>()
+            })?;
+            for (slot, file) in open.iter_mut().skip(1).zip(files) {
+                *slot = Some(file);
+            }
+        }
+        Ok(Self {
             dir: dir.to_path_buf(),
-            writers,
-            buffers,
-            phantom: PhantomData,
-        }
+            open,
+        })
     }
 
-    fn flush_bucket(&mut self, bucket_id: usize) -> Result<(), SerialCollationError> {
-        self.write_buffer(bucket_id, true)
-    }
-
-    fn write_buffer(
-        &mut self,
-        bucket_id: usize,
-        flush_writer: bool,
+    /// Appends `records`, whole path-info records, to `partition`'s file.
+    fn append(
+        &self,
+        partition: usize,
+        records: &[u8],
+        io: &ExpansionIoTimes,
     ) -> Result<(), SerialCollationError> {
-        if bucket_id >= self.writers.len() {
-            return Err(SerialCollationError::MalformedCoordBucket(self.dir.clone()));
-        }
-        if self.buffers[bucket_id].is_empty() {
-            if flush_writer && let Some(writer) = self.writers[bucket_id].as_mut() {
-                writer.flush().map_err(|source| SerialCollationError::Io {
-                    path: vertex_path_info_bucket_path(&self.dir, bucket_id),
+        if let Some(open) = self.open.get(partition).and_then(Option::as_ref) {
+            let started = Instant::now();
+            let offset = open.end.fetch_add(records.len() as u64, Ordering::Relaxed);
+            open.file
+                .write_all_at(records, offset)
+                .map_err(|source| SerialCollationError::Io {
+                    path: open.path.clone(),
                     source,
                 })?;
-            }
-            return Ok(());
-        }
-        if self.writers[bucket_id].is_none() {
-            let path = vertex_path_info_bucket_path(&self.dir, bucket_id);
-            let file = OpenOptions::new()
+            ExpansionIoTimes::add(&io.append_writes, started.elapsed());
+        } else {
+            let path = vertex_path_info_bucket_path(&self.dir, partition);
+            let started = Instant::now();
+            let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
@@ -7182,28 +7267,107 @@ impl<const K: usize> VertexPathInfoBucketWriters<K> {
                     path: path.clone(),
                     source,
                 })?;
-            self.writers[bucket_id] = Some(BufWriter::with_capacity(
-                VERTEX_PATH_INFO_WRITE_BUFFER,
-                file,
-            ));
+            let opened = Instant::now();
+            file.write_all(records)
+                .map_err(|source| SerialCollationError::Io { path, source })?;
+            let written = Instant::now();
+            // Timed on its own: on NFS, a close waits for the file's writes
+            // to reach the server.
+            drop(file);
+            ExpansionIoTimes::add(&io.append_opens, opened.duration_since(started));
+            ExpansionIoTimes::add(&io.append_writes, written.duration_since(opened));
+            ExpansionIoTimes::add(&io.append_closes, written.elapsed());
         }
-        let writer = self.writers[bucket_id]
-            .as_mut()
-            .expect("vertex path-info writer was just created");
-        writer
-            .write_all(&self.buffers[bucket_id])
-            .map_err(|source| SerialCollationError::Io {
-                path: vertex_path_info_bucket_path(&self.dir, bucket_id),
-                source,
-            })?;
-        if flush_writer {
-            writer.flush().map_err(|source| SerialCollationError::Io {
-                path: vertex_path_info_bucket_path(&self.dir, bucket_id),
-                source,
-            })?;
-        }
-        self.buffers[bucket_id].clear();
+        io.appends.fetch_add(1, Ordering::Relaxed);
+        io.appended_bytes
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Loads `partition`'s path-info into `map`. A file kept open is read
+    /// through its handle, up to its end, and then handed to `closer`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_into<const K: usize>(
+        &mut self,
+        partition: usize,
+        malformed_path: &Path,
+        map: &ExpansionPathInfoTable<K>,
+        pool: &ThreadPool,
+        closer: &mut BackgroundFileCloser,
+        read_elapsed: &mut Duration,
+        insert_elapsed: &mut Duration,
+    ) -> Result<(), SerialCollationError> {
+        let Some(OpenVertexPathInfoFile { path, file, end }) =
+            self.open.get_mut(partition).and_then(Option::take)
+        else {
+            return read_vertex_path_info_bucket_into::<K>(
+                &self.dir,
+                partition,
+                malformed_path,
+                map,
+                pool,
+                read_elapsed,
+                insert_elapsed,
+            );
+        };
+        let loaded = load_vertex_path_info_into::<K>(
+            &file,
+            &path,
+            end.into_inner(),
+            malformed_path,
+            map,
+            pool,
+            read_elapsed,
+            insert_elapsed,
+        );
+        closer.close(file);
+        loaded
+    }
+}
+
+/// Closes files on threads of their own, each as it is handed over: on NFS,
+/// a close waits until the file's pending writes reach the server.
+#[derive(Default)]
+struct BackgroundFileCloser {
+    closing: Vec<std::thread::JoinHandle<Duration>>,
+}
+
+impl BackgroundFileCloser {
+    fn close(&mut self, file: File) {
+        // A thread that cannot start drops its closure, and the file is
+        // closed here instead.
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("file-closer".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                drop(file);
+                started.elapsed()
+            })
+        {
+            self.closing.push(handle);
+        }
+    }
+
+    /// Waits for every close, and returns how many there were and their
+    /// summed time.
+    fn finish(mut self) -> (usize, Duration) {
+        let count = self.closing.len();
+        let time = self
+            .closing
+            .drain(..)
+            .map(|handle| handle.join().unwrap_or_default())
+            .sum();
+        (count, time)
+    }
+}
+
+impl Drop for BackgroundFileCloser {
+    /// After an error elsewhere, still waits for the closes, so no file is
+    /// open once expansion returns.
+    fn drop(&mut self) {
+        for handle in self.closing.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -7469,6 +7633,8 @@ fn decoded_vertex_path_info_record<const K: usize>(bytes: &[u8]) -> VertexPathIn
     }
 }
 
+/// Opens bucket `bucket_id`'s path-info file in `dir`, if there is one, and
+/// loads it into `map`.
 fn read_vertex_path_info_bucket_into<const K: usize>(
     dir: &Path,
     bucket_id: usize,
@@ -7479,16 +7645,46 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
     insert_elapsed: &mut Duration,
 ) -> Result<(), SerialCollationError> {
     let path = vertex_path_info_bucket_path(dir, bucket_id);
-    if !path.exists() {
-        return Ok(());
-    }
-    let record_len = vertex_path_info_record_len::<K>();
-    let byte_len = fs::metadata(&path)
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(SerialCollationError::Io { path, source }),
+    };
+    let byte_len = file
+        .metadata()
         .map_err(|source| SerialCollationError::Io {
             path: path.clone(),
             source,
         })?
-        .len() as usize;
+        .len();
+    load_vertex_path_info_into::<K>(
+        &file,
+        &path,
+        byte_len,
+        malformed_path,
+        map,
+        pool,
+        read_elapsed,
+        insert_elapsed,
+    )
+}
+
+/// Loads the first `byte_len` bytes of `file`, a path-info file at `path`,
+/// into `map`, its workers each reading whole-record chunks.
+#[allow(clippy::too_many_arguments)]
+fn load_vertex_path_info_into<const K: usize>(
+    file: &File,
+    path: &Path,
+    byte_len: u64,
+    malformed_path: &Path,
+    map: &ExpansionPathInfoTable<K>,
+    pool: &ThreadPool,
+    read_elapsed: &mut Duration,
+    insert_elapsed: &mut Duration,
+) -> Result<(), SerialCollationError> {
+    let record_len = vertex_path_info_record_len::<K>();
+    let byte_len = usize::try_from(byte_len)
+        .map_err(|_| SerialCollationError::MalformedCoordBucket(malformed_path.to_path_buf()))?;
     if !byte_len.is_multiple_of(record_len) {
         return Err(SerialCollationError::MalformedCoordBucket(
             malformed_path.to_path_buf(),
@@ -7498,10 +7694,6 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
         let records_per_chunk = (1024 * 1024 / record_len).max(1);
         let record_count = byte_len / record_len;
         let next_record = AtomicUsize::new(0);
-        let file = File::open(&path).map_err(|source| SerialCollationError::Io {
-            path: path.clone(),
-            source,
-        })?;
         let worker_count = pool.current_num_threads().max(1).min(record_count.max(1));
         let worker_times = pool.install(|| {
             (0..worker_count)
@@ -7530,7 +7722,7 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
                         let started = Instant::now();
                         file.read_exact_at(bytes, (start * record_len) as u64)
                             .map_err(|source| SerialCollationError::Io {
-                                path: path.clone(),
+                                path: path.to_path_buf(),
                                 source,
                             })?;
                         read_time += started.elapsed();
@@ -7560,10 +7752,6 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
         return Ok(());
     }
     let next_record = AtomicUsize::new(0);
-    let file = File::open(&path).map_err(|source| SerialCollationError::Io {
-        path: path.clone(),
-        source,
-    })?;
     let worker_count = pool.current_num_threads().max(1).min(chunk_count);
     let worker_times = pool.install(|| {
         (0..worker_count)
@@ -7582,7 +7770,7 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
                     let started = Instant::now();
                     file.read_exact_at(chunk, (start * record_len) as u64)
                         .map_err(|source| SerialCollationError::Io {
-                            path: path.clone(),
+                            path: path.to_path_buf(),
                             source,
                         })?;
                     read_time += started.elapsed();
@@ -16409,6 +16597,143 @@ mod parallel_discontinuity_tests {
     fn path_info_buckets_load_in_parallel_chunks() {
         check_chunked_path_info_load::<31>();
         check_chunked_path_info_load::<63>();
+    }
+
+    #[test]
+    fn path_info_descriptor_budget_counts_files_writers_and_margin() {
+        assert_eq!(
+            path_info_descriptors_needed(128, 512),
+            128 + 512 + PATH_INFO_SPARE_DESCRIPTORS
+        );
+        assert_eq!(path_info_descriptors_needed(usize::MAX, 1), usize::MAX);
+    }
+
+    /// Appends to the partitions' path-info files from many tasks at once,
+    /// on top of contraction's meta-vertices, and loads each partition in
+    /// turn, as expansion does.
+    fn check_path_info_files<const K: usize>(keep_open: bool) {
+        let dir = scratch_dir(&format!("path-info-files-k{K}-{keep_open}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record_len = vertex_path_info_record_len::<K>();
+        // φ and four partitions. Partition 1 gets nothing.
+        let partition_count = 5;
+        let record = |i: usize| VertexPathInfo::<K> {
+            vertex: Kmer::from_bits(2 * i as u128 + 1),
+            info: PathInfo {
+                path_id: Kmer::from_bits(i as u128 + 5),
+                rank: (i % 1_000) as u64 + 1,
+                exit_side: if i.is_multiple_of(2) {
+                    Side::Front
+                } else {
+                    Side::Back
+                },
+                is_cycle: i.is_multiple_of(7),
+            },
+        };
+        let encoded = |first: usize, count: usize| {
+            let mut bytes = Vec::with_capacity(count * record_len);
+            for i in first..first + count {
+                bytes.extend_from_slice(&encoded_vertex_path_info_record(&record(i))[..record_len]);
+            }
+            bytes
+        };
+        let mut expected = vec![Vec::new(); partition_count];
+        for (partition, first, count) in [(2, 0, 1_000), (4, 1_000, 500)] {
+            fs::write(
+                vertex_path_info_bucket_path(&dir, partition),
+                encoded(first, count),
+            )
+            .unwrap();
+            expected[partition].extend(first..first + count);
+        }
+        // Many small appends, encoded beforehand, so that they overlap.
+        let tasks = (0..2_000)
+            .map(|task| (2 + task % 3, 10_000 + task * 100, 1 + task * 37 % 90))
+            .collect::<Vec<_>>();
+        let payloads = tasks
+            .iter()
+            .map(|&(partition, first, count)| (partition, encoded(first, count)))
+            .collect::<Vec<_>>();
+        let pool = pool(8);
+        let mut files = VertexPathInfoFiles::open(&dir, partition_count, keep_open, &pool).unwrap();
+        let io = ExpansionIoTimes::default();
+        pool.install(|| {
+            payloads
+                .par_iter()
+                .with_max_len(1)
+                .try_for_each(|(partition, bytes)| files.append(*partition, bytes, &io))
+        })
+        .unwrap();
+        for &(partition, first, count) in &tasks {
+            expected[partition].extend(first..first + count);
+        }
+        assert_eq!(io.appends.load(Ordering::Relaxed), tasks.len() as u64);
+        assert_eq!(
+            io.appended_bytes.load(Ordering::Relaxed),
+            tasks
+                .iter()
+                .map(|&(_, _, count)| (count * record_len) as u64)
+                .sum::<u64>()
+        );
+        if keep_open {
+            assert_eq!(io.append_opens.load(Ordering::Relaxed), 0);
+            assert_eq!(io.append_closes.load(Ordering::Relaxed), 0);
+        }
+        let mut closer = BackgroundFileCloser::default();
+        let mut read = Duration::ZERO;
+        let mut insert = Duration::ZERO;
+        for partition in 1..partition_count {
+            let table =
+                ExpansionPathInfoTable::<K>::with_max_entries(expected[partition].len() + 1);
+            table.clear();
+            files
+                .load_into::<K>(
+                    partition,
+                    &dir,
+                    &table,
+                    &pool,
+                    &mut closer,
+                    &mut read,
+                    &mut insert,
+                )
+                .unwrap();
+            for &i in &expected[partition] {
+                assert_eq!(
+                    table.get(record(i).vertex),
+                    Some(record(i).info),
+                    "partition {partition}, record {i}"
+                );
+            }
+            for (other, records) in expected.iter().enumerate() {
+                if other != partition
+                    && let Some(&i) = records.first()
+                {
+                    assert_eq!(table.get(record(i).vertex), None, "partition {partition}");
+                }
+            }
+        }
+        assert!(files.open.iter().all(Option::is_none));
+        let (closed, _) = closer.finish();
+        assert_eq!(closed, if keep_open { partition_count - 1 } else { 0 });
+        // Every append landed whole, where no other did.
+        for (partition, records) in expected.iter().enumerate().skip(1) {
+            let len = fs::metadata(vertex_path_info_bucket_path(&dir, partition))
+                .map_or(0, |metadata| metadata.len());
+            assert_eq!(
+                len,
+                (records.len() * record_len) as u64,
+                "partition {partition}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_info_files_take_concurrent_appends_kept_open_or_not() {
+        for keep_open in [true, false] {
+            check_path_info_files::<31>(keep_open);
+            check_path_info_files::<63>(keep_open);
+        }
     }
 
     /// Writes three buckets through the background writer, one of them empty,

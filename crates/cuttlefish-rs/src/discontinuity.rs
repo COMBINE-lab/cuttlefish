@@ -1226,6 +1226,38 @@ struct ExpansionEmitContext<'a, 'w, const K: usize> {
     range_index: &'a ExternalRangeIndex,
     ranges_per_bucket: usize,
     error_path: &'a Path,
+    io: &'a ExpansionIoTimes,
+}
+
+/// Worker time the expansion edge pass spends in I/O, summed over its
+/// workers, in nanoseconds, for the phase log.
+#[derive(Default)]
+struct ExpansionIoTimes {
+    /// Reading the tasks' bytes from the edge matrix's files.
+    block_reads: AtomicU64,
+    /// Opening, writing and closing later partitions' path-info files, to
+    /// append the path-info a row task inferred.
+    append_opens: AtomicU64,
+    append_writes: AtomicU64,
+    append_closes: AtomicU64,
+    appends: AtomicU64,
+    appended_bytes: AtomicU64,
+    /// Handing the emitted path records to their buckets' writers, waits
+    /// for a bucket's lock and its writes included.
+    path_record_writes: AtomicU64,
+}
+
+impl ExpansionIoTimes {
+    fn add(counter: &AtomicU64, elapsed: Duration) {
+        counter.fetch_add(
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn seconds(counter: &AtomicU64) -> f64 {
+        counter.load(Ordering::Relaxed) as f64 / 1e9
+    }
 }
 
 /// One expansion worker's reusable buffers.
@@ -4403,7 +4435,9 @@ impl SerialDiscontinuityExpander {
             path_records,
             used_path_buckets,
         } = scratch;
+        let read_started = Instant::now();
         let bytes = task.source.bytes(read)?;
+        ExpansionIoTimes::add(&context.io.block_reads, read_started.elapsed());
         let map = context.map;
         let error_path = context.error_path;
         vertex_records.clear();
@@ -4531,7 +4565,9 @@ impl SerialDiscontinuityExpander {
         if let ExpansionBlock::Row(col) = task.tag
             && !vertex_records.is_empty()
         {
+            let io = context.io;
             let path = vertex_path_info_bucket_path(context.vertex_path_info_dir, col);
+            let started = Instant::now();
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -4540,15 +4576,28 @@ impl SerialDiscontinuityExpander {
                     path: path.clone(),
                     source,
                 })?;
+            let opened = Instant::now();
             file.write_all(vertex_records)
                 .map_err(|source| SerialCollationError::Io { path, source })?;
+            let written = Instant::now();
+            // Timed on its own: on NFS, a close waits for the file's writes
+            // to reach the server.
+            drop(file);
+            ExpansionIoTimes::add(&io.append_opens, opened.duration_since(started));
+            ExpansionIoTimes::add(&io.append_writes, written.duration_since(opened));
+            ExpansionIoTimes::add(&io.append_closes, written.elapsed());
+            io.appends.fetch_add(1, Ordering::Relaxed);
+            io.appended_bytes
+                .fetch_add(vertex_records.len() as u64, Ordering::Relaxed);
         }
+        let started = Instant::now();
         for bucket_id in used_path_buckets.drain(..) {
             context
                 .edge_writers
                 .write_path_records(bucket_id, &path_records[bucket_id])?;
             path_records[bucket_id].clear();
         }
+        ExpansionIoTimes::add(&context.io.path_record_writes, started.elapsed());
         Ok((phantoms, unresolved, inferred, emitted))
     }
 
@@ -4630,6 +4679,7 @@ impl SerialDiscontinuityExpander {
         let mut path_info_clear_elapsed = Duration::default();
         let mut compressed_diagonal_elapsed = Duration::default();
         let mut edge_pass_elapsed = Duration::default();
+        let io_times = ExpansionIoTimes::default();
         let context = ExpansionEmitContext {
             map: &map,
             vertex_path_info_dir: &vertex_path_info_dir,
@@ -4638,6 +4688,7 @@ impl SerialDiscontinuityExpander {
             range_index: &range_index,
             ranges_per_bucket,
             error_path,
+            io: &io_times,
         };
         let expansion_work_started = Instant::now();
 
@@ -4729,6 +4780,19 @@ impl SerialDiscontinuityExpander {
             path_info_load_elapsed.as_secs_f64(),
             compressed_diagonal_elapsed.as_secs_f64(),
             edge_pass_elapsed.as_secs_f64(),
+        );
+        eprintln!(
+            "cuttlefish: blocked expansion edge I/O, summed over workers: block reads {:.3}s, path-info appends {:.3}s (open {:.3}s, write {:.3}s, close {:.3}s; {} appends, {:.1} MB), path records {:.3}s",
+            ExpansionIoTimes::seconds(&io_times.block_reads),
+            ExpansionIoTimes::seconds(&io_times.append_opens)
+                + ExpansionIoTimes::seconds(&io_times.append_writes)
+                + ExpansionIoTimes::seconds(&io_times.append_closes),
+            ExpansionIoTimes::seconds(&io_times.append_opens),
+            ExpansionIoTimes::seconds(&io_times.append_writes),
+            ExpansionIoTimes::seconds(&io_times.append_closes),
+            io_times.appends.load(Ordering::Relaxed),
+            io_times.appended_bytes.load(Ordering::Relaxed) as f64 / 1e6,
+            ExpansionIoTimes::seconds(&io_times.path_record_writes),
         );
         let mut record_manifest = edge_writers.finish(&expansion_pool)?;
         record_manifest.sort_by(|left, right| {

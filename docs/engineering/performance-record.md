@@ -4091,12 +4091,14 @@ the next partition.
 The phase logs name the new steps:
 
 ```text
-cuttlefish: blocked contraction detail: setup 0.325s, partition contraction 7.667s, reinsertion 0.190s, meta write 0.589s (writer thread busy 6.032s), block flush 0.008s
-cuttlefish: blocked expansion phases: path-info load 5.215s, compressed diagonal 1.146s, row, diagonal and phi edges 7.339s
+cuttlefish: blocked contraction detail: setup 0.325s, partition contraction 8.101s, reinsertion 0.206s, meta write 0.653s (writer thread busy 6.897s), block flush 0.013s
+cuttlefish: blocked expansion phases: path-info load 5.153s, compressed diagonal 1.201s, row, diagonal and phi edges 6.932s
+cuttlefish: blocked expansion edge I/O, summed over workers: block reads 78.714s, path-info appends 15.810s (open 1.166s, write 14.352s, close 0.292s; 53151 appends, 6211.6 MB), path records 31.745s
 ```
 
 "meta write" is the time contraction waited for the writer, and "table
-clear" is gone from the "fused contraction phases" line.
+clear" is gone from the "fused contraction phases" line. The third line is
+described below, under the edge pass's I/O.
 
 ### Measurements
 
@@ -4175,20 +4177,72 @@ unresolved. Builds stopped after expansion reached its end in 66.4–66.7 s at
 64 threads on the shared host, against 113.9–120.3 s, and the uncolored full
 build took 83.7 s in all.
 
+### The edge pass's I/O
+
+Expansion's edge pass also logs, summed over its workers, the time spent
+reading blocks, appending inferred path-info to later partitions' files
+(opening, writing and closing each), and handing path records to their
+writers. Encoding meta-vertex records in parallel, which does not touch
+expansion, was tried against the change in interleaved rounds: three per
+host and thread count, two on the node's NVMe drive (see the meta-vertex
+writer, below). The edge passes of its runs:
+
+| Storage | Threads | Edge pass | Worker time | Block reads | Opens | Writes | Closes | Path records |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SSD, shared host | 64 | 6.7–7.3 s | 426–469 s | 61–76 s | 1.0–1.1 s | 12.4–12.6 s | 0.3 s | 29.5–31.0 s |
+| SSD, shared host | 192 | 6.9–7.8 s | 1,321–1,503 s | 234–347 s | 2.0–2.8 s | 28.5–33.5 s | 0.6–0.7 s | 98–270 s |
+| NVMe, node | 192 | 4.5–4.7 s | 856–902 s | 251–278 s | 0.6–0.8 s | 6.0–6.6 s | 0.1 s | 41–57 s |
+| NFS, node | 192 | 41.4–48.1 s | 7,943–9,226 s | 100–126 s | 5,646–6,805 s | 13.5–18.7 s | 196–250 s | 102–234 s |
+
+Worker time is the pass's wall time times its threads.
+
+- Each build appended 6.2 GB of inferred path-info in about 53,150 appends.
+  Every read of a row block that infers path-info for a later partition
+  opens that partition's file, appends to it and closes it, as develop did.
+- On NFS the opens took 71–74% of the pass's worker time, 106–128 ms each on
+  average, while writing the same 6.2 GB took 13.5–18.7 s. On local storage
+  the opens took about 1 s in all.
+
+### Memory
+
+The sampler takes the build's peak resident memory from the kernel when the
+process ends, and its resident memory every 0.5 s. The highest sample in each
+phase, over both builds of those rounds:
+
+| Host | Threads | Peak | Partitioning | Local contraction | Discontinuity contraction | Expansion |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared host, SSD | 64 | 28.4–29.3 GiB | 4.9 GiB | 28.2–29.2 GiB | 2.8–3.3 GiB | 3.4 GiB |
+| Shared host, SSD | 192 | 45.7–46.4 GiB | 7.1 GiB | 45.6–46.1 GiB | 3.0–3.1 GiB | 4.0 GiB |
+| Node, NVMe | 192 | 50.3–51.8 GiB | 9.3 GiB | 50.2–51.6 GiB | 6.2–6.8 GiB | 6.1–6.3 GiB |
+| Node, NFS | 192 | 49.3–49.9 GiB | 9.3 GiB | 49.1–49.9 GiB | 4.9–5.0 GiB | 6.1–6.2 GiB |
+
+Local contraction sets the build's peak. Expansion's figure includes its
+470 MB path-info table. Full builds of the change at 64 threads on the
+shared host peaked at 29.0–29.1 GiB uncolored and 40.9–41.9 GiB colored,
+both in local contraction.
+
 ### Left as it was
 
 - **The compressed diagonal's walk** stays on one thread, since each chain
   resolves from its end. It took 1.2–1.6 s on the shared host and 1.1–1.3 s
   on the node, a little longer than develop's 1.1–1.2 s and 0.9–1.2 s; why
   is not measured.
-- **The meta-vertex writer** encodes each record as it writes it. At 192
-  threads on the shared host it was busy for 7.1 s of contraction's 9.8 s,
-  so a faster contraction would wait for it unless the records were encoded
-  in parallel first.
+- **The meta-vertex writer** still encodes each record as it writes it.
+  Encoding a partition's records in parallel first, so that the writer only
+  wrote, was tried against this change in interleaved rounds on both hosts.
+  The writer's busy time fell by 0.4–1.2 s, but contraction spent 0.4–0.5 s
+  encoding, and on local storage it took 0.02–0.54 s longer in every round.
+  On NFS it waited 1.3–2.5 s for the writer, against 3.0–5.0 s, but took 4.1
+  and 4.8 s less in two rounds and 3.4 s more in the third, while its column
+  scan varied by 7.5 s between runs. The writer's time is its writes: 4.3 GB
+  into one file per partition, at 0.6–0.75 GB/s on the shared host's SSD.
 - **Partitions are still expanded one after another.** A partition's
   path-info load and its compressed diagonal's walk finish before its edges
   start, and took 6.2–6.4 s of expansion's 13.5–14.3 s at 64 threads on the
   shared host. Loading the next partition beside the current one's edges
-  would need a second table.
+  would need a second table, of 470 MB at k = 63.
+- **Inferred path-info is appended one read at a time.** About 53,150 opens,
+  appends and closes per build, which on NFS took most of the edge pass's
+  worker time.
 - **Discontinuity contraction** still writes the edges it appends under the
   block's lock.

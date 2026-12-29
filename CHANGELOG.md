@@ -112,10 +112,14 @@
   partition loads it, where it opened the file for each of about 53,000
   appends, if the descriptor limit leaves room. On NFS at 192 threads that
   took expansion from 53.2–56.9 s to 30.0–34.2 s; on local storage it took
-  as long, or at 192 threads on the shared host 0.8–3.6 s less. The tables,
-  the edge matrix and the file formats are unchanged. Full builds give the
-  same 185,222,150 unitigs, and colored builds the same color sets.
-  Details are in
+  as long, or at 192 threads on the shared host 0.8–3.6 s less. On a network
+  filesystem it also starts writing its path records back to the server as
+  it writes them, so the closes after its last partition send only the last
+  1.2–1.4 GB: on NFS at 192 threads they took 1.2–2.6 s, against 5.1–5.6 s,
+  and the path-info map after them read about 2 GB less back from the server
+  and took 37.4–38.5 s, against 40.6–42.9 s. The tables, the edge matrix and
+  the file formats are unchanged. Full builds give the same 185,222,150
+  unitigs, and colored builds the same color sets. Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++

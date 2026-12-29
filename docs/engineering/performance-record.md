@@ -4291,6 +4291,75 @@ edge pass's workers.
   one short of the 224 needed, so each append opened its file, and a hard
   limit of 384 kept the files open; both built the expected graph.
 
+### Path records written back while expanding
+
+Expansion's edges go to path-record writers, one file per local-unitig
+bucket: 952 files at 192 threads on the node, 512 at 64 threads on the
+shared host. A writer holds a 1 MiB buffer of records, and records wait in
+small per-worker buffers before that, so on the 15 Gbp pangenome at k = 63,
+4.1–4.4 GB of the 5.4 GB of path records reached the files during the edge
+passes, a buffer at a time, and the rest after the last partition. On NFS,
+closing a file sends the server what the file still holds in dirty pages,
+and waits for it. The kernel writes dirty pages back by itself only once
+they are 30 s old or past `vm.dirty_background_ratio` of memory, about
+100 GB on the node. So the closes after the last partition sent most of the
+5.4 GB at once, over the mount's single NFSv3 connection, on which a 4.3 GB
+`dd` ran at 0.60–0.66 GB/s.
+
+On a network filesystem under Linux, a thread now asks the kernel to start
+writing each 1 MiB buffer back as its writer flushes it (`sync_file_range`
+with `SYNC_FILE_RANGE_WRITE`), so the transfer runs during the edge passes.
+It keeps at most 32 MiB in flight, waiting for the oldest range before it
+starts another, since the pass's reads share the connection. It stops before
+the writers close their files, which then send only what came last.
+`CF3_RS_EARLY_WRITEBACK=on` or `off` overrides the choice. The log, whose
+second line is printed either way:
+
+```text
+cuttlefish: expansion starts writing its path records back as it writes them, at most 32 MiB in flight: the work directory is on a network filesystem (nfs)
+cuttlefish: expansion wrote out and closed its 952 path-record file(s) in 1.236s
+cuttlefish: path-record writeback started for 3946 range(s), 4137.7 MB, while expanding; waited 1.228s to keep within the window; 0 range(s), 0.0 MB, left to the closes; 0 call(s) refused
+```
+
+One build ran with the writeback off and on, in three interleaved rounds on
+the node at 192 threads with the work directory on NFS, alternating which
+went first. Each run stopped once the path-info map, the phase after
+expansion, completed.
+
+| Writeback | Expansion | Closing path-record files | Path-info load | Edge pass | Path-info map |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| off | 26.53–30.64 s | 5.07–5.59 s | 7.51–7.60 s | 11.01–16.04 s | 40.62–42.92 s |
+| on | 23.00–34.13 s | 1.24–2.61 s | 8.07–11.19 s | 11.05–19.76 s | 37.44–38.53 s |
+
+- **The closes after the last partition** took 2.7–4.4 s less in every
+  round. The thread had started 3,946–3,951 ranges, 4.1 GB, with none left,
+  and waited 1.2–3.2 s in all on ranges in flight. What remained for the
+  closes was the 1.2–1.4 GB still in the workers' buffers and the writers'
+  partial ones, written and sent at the end.
+- **The path-info map** took 2.1–5.5 s less in every round. It read 7.4–7.9
+  GB from the server, against 9.6–10.0 GB: the client kept more of the path
+  records in its cache when they went out a buffer at a time than when the
+  closes sent them in one burst. Why is not measured.
+- **The path-info loads** took 0.6–3.6 s longer in every round, reading
+  partitions' path-info files over the connection the writeback shares.
+- **Expansion** as a whole moved by −3.5, +6.1 and −6.2 s in the three
+  rounds, while its edge pass ranged from 11.0 to 19.8 s between runs.
+  Expansion and the map together took 9.0 and 8.2 s less in two rounds, and
+  2.0 s more in the round whose edge pass was slowest.
+- **Local storage.** Without the override, the writeback runs only on a
+  network filesystem. Forced on at 64 threads on the shared host's SSD, it
+  started 4,160–4,171 ranges, 4.4 GB, and the writers then closed their
+  files in 0.15–0.17 s; timings with it on and off were not compared there.
+- **Memory.** Local contraction, which ends before expansion starts the
+  writeback, still set every run's peak, at 49.6–49.8 GiB; within a round,
+  the run with the writeback on peaked 0.07–0.24 GiB higher in that phase.
+- **Graph.** Full builds with the writeback forced on, at 64 threads on the
+  shared host, gave the same graph as 3.1.0: all 185,222,150
+  strand-normalized unitigs matched, uncolored and colored, and the colored
+  build had develop's 34,512,347 distinct color sets. Under CI's descriptor
+  limits on Linux, every case built the expected graph with the writeback
+  forced on and with it off.
+
 ### Left as it was
 
 - **The compressed diagonal's walk** stays on one thread, since each chain
@@ -4311,7 +4380,11 @@ edge pass's workers.
   start, and took 6.2–6.4 s of expansion's 13.5–14.3 s at 64 threads on the
   shared host. Loading the next partition beside the current one's edges
   would need a second table, of 470 MB at k = 63.
-- **The path-record writers' files** are flushed and closed after the last
-  partition, which took 4.8–6.4 s on NFS and under 0.1 s on NVMe.
+- **The path records still buffered after the last partition**, 1.2–1.4 GB
+  at 192 threads, are written and their files closed then, which took
+  1.2–2.6 s on NFS with the writeback and under 0.2 s on local storage.
+- **The path-info map** of an uncolored build took 37.4–42.9 s on NFS at 192
+  threads, against 3.6–3.8 s on the shared host's SSD at 64 threads. On NFS
+  it read 7.4–10.0 GB from the server and wrote 10.0–10.1 GB.
 - **Discontinuity contraction** still writes the edges it appends under the
   block's lock.

@@ -19,9 +19,11 @@
 //! this implementation safely over time.
 
 mod resource;
+mod writeback;
 
 pub(crate) use resource::{current_open_file_count, open_file_limit};
 pub use resource::{raise_open_file_limit, report_process_memory, trim_process_allocations};
+use writeback::{Writeback, WritebackStats, WrittenRange};
 
 use crate::DEFAULT_VERTEX_PARTITIONS;
 use crate::Side;
@@ -48,6 +50,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -4625,8 +4628,22 @@ impl SerialDiscontinuityExpander {
             path: edge_path_info_dir.clone(),
             source,
         })?;
-        let edge_writers =
-            ConcurrentStitchedCoordWriters::new(&edge_path_info_dir, bucket_count, threads);
+        let edge_writeback = writeback::choice_for(&edge_path_info_dir).and_then(|reason| {
+            let started = Writeback::start(PATH_RECORD_WRITEBACK_WINDOW);
+            if started.is_some() {
+                eprintln!(
+                    "cuttlefish: expansion starts writing its path records back as it writes them, at most {} MiB in flight: {reason}",
+                    PATH_RECORD_WRITEBACK_WINDOW >> 20,
+                );
+            }
+            started
+        });
+        let edge_writers = ConcurrentStitchedCoordWriters::new(
+            &edge_path_info_dir,
+            bucket_count,
+            threads,
+            edge_writeback,
+        );
         let mut path_info_files = VertexPathInfoFiles::for_expansion(
             &contraction.meta_vertex_dir,
             partition_count,
@@ -4789,7 +4806,24 @@ impl SerialDiscontinuityExpander {
             io_times.appended_bytes.load(Ordering::Relaxed) as f64 / 1e6,
             ExpansionIoTimes::seconds(&io_times.path_record_writes),
         );
-        let mut record_manifest = edge_writers.finish(&expansion_pool)?;
+        let finish_started = Instant::now();
+        let (mut record_manifest, writeback) = edge_writers.finish(&expansion_pool)?;
+        eprintln!(
+            "cuttlefish: expansion wrote out and closed its {} path-record file(s) in {:.3}s",
+            record_manifest.len(),
+            finish_started.elapsed().as_secs_f64(),
+        );
+        if let Some(stats) = writeback {
+            eprintln!(
+                "cuttlefish: path-record writeback started for {} range(s), {:.1} MB, while expanding; waited {:.3}s to keep within the window; {} range(s), {:.1} MB, left to the closes; {} call(s) refused",
+                stats.started,
+                stats.started_bytes as f64 / 1e6,
+                stats.waited.as_secs_f64(),
+                stats.left,
+                stats.left_bytes as f64 / 1e6,
+                stats.errors,
+            );
+        }
         record_manifest.sort_by(|left, right| {
             left.bucket_id
                 .cmp(&right.bucket_id)
@@ -6702,6 +6736,11 @@ const MATERIALIZED_STITCH_COORD_SHARD_WRITE_BUFFER: usize = 16 * 1024;
 const FINAL_UNITIG_BUCKET_WRITE_BUFFER: usize = 128 * 1024;
 const STITCH_COORD_SHARD_WRITE_BUFFER: usize = 1024 * 1024;
 const STITCH_COORD_RECORD_WRITE_BUFFER: usize = 1024 * 1024;
+/// Bytes of expansion's path records in flight to the server at once, when
+/// [`Writeback`] sends them early: 32 record buffers. On a single-connection
+/// NFS mount that moved about 1.1 GB/s, that is about 30 ms of transfer for a
+/// read to queue behind.
+const PATH_RECORD_WRITEBACK_WINDOW: u64 = 32 * STITCH_COORD_RECORD_WRITE_BUFFER as u64;
 /// Buffer per stream -- coordinates, labels, colors -- of one materialized
 /// max-unitig shard writer. There is a writer per coordinate bucket, 1024 of
 /// them, all live for the whole map phase, so this is multiplied by roughly
@@ -10312,6 +10351,9 @@ impl Drop for SlotOccupancy<'_> {
 }
 
 struct ConcurrentStitchedCoordWriters<'a> {
+    /// Starts the writeback of what the writers write, if asked to. Declared
+    /// before `writers`, so a drop stops its thread before the files close.
+    writeback: Option<Writeback>,
     coord_dir: &'a Path,
     writers: Vec<Mutex<Option<StitchedCoordShardWriter>>>,
     worker_buffers: Vec<UnsafeCell<Vec<Option<Vec<StitchedCoordRecord>>>>>,
@@ -10331,8 +10373,14 @@ struct ConcurrentStitchedCoordWriters<'a> {
 unsafe impl Sync for ConcurrentStitchedCoordWriters<'_> {}
 
 impl<'a> ConcurrentStitchedCoordWriters<'a> {
-    fn new(coord_dir: &'a Path, bucket_count: usize, workers: usize) -> Self {
+    fn new(
+        coord_dir: &'a Path,
+        bucket_count: usize,
+        workers: usize,
+        writeback: Option<Writeback>,
+    ) -> Self {
         Self {
+            writeback,
             coord_dir,
             writers: (0..bucket_count).map(|_| Mutex::new(None)).collect(),
             worker_buffers: (0..workers.max(1) + 1)
@@ -10366,8 +10414,17 @@ impl<'a> ConcurrentStitchedCoordWriters<'a> {
             )?);
         }
         let writer = writer.as_mut().expect("bucket writer was just created");
+        let written_before = writer.written;
         for &record in records {
             writer.write_record(record)?;
+        }
+        // Only once a record buffer has gone to the file: the first range
+        // then carries the header with it.
+        if let Some(writeback) = &self.writeback
+            && writer.written != written_before
+            && let Some(range) = writer.take_written_range()?
+        {
+            writeback.queue(range);
         }
         Ok(())
     }
@@ -10406,10 +10463,14 @@ impl<'a> ConcurrentStitchedCoordWriters<'a> {
         Ok(())
     }
 
+    /// Writes what the workers still hold and closes every file. Stops the
+    /// writeback thread first, since the closes end its descriptors, and
+    /// returns what it did.
     fn finish(
         self,
         pool: &ThreadPool,
-    ) -> Result<Vec<StitchedCoordBucketEntry>, SerialCollationError> {
+    ) -> Result<(Vec<StitchedCoordBucketEntry>, Option<WritebackStats>), SerialCollationError> {
+        let writeback = self.writeback.map(Writeback::finish);
         let bucket_count = self.writers.len();
         let mut pending_by_bucket = (0..bucket_count)
             .map(|_| Vec::<Vec<StitchedCoordRecord>>::new())
@@ -10455,7 +10516,7 @@ impl<'a> ConcurrentStitchedCoordWriters<'a> {
                 })
                 .collect::<Result<Vec<_>, SerialCollationError>>()
         })?;
-        Ok(entries.into_iter().flatten().collect())
+        Ok((entries.into_iter().flatten().collect(), writeback))
     }
 }
 
@@ -10509,6 +10570,10 @@ struct StitchedCoordShardWriter {
     out: BufWriter<File>,
     record_buffer: Vec<u8>,
     records: u64,
+    /// Bytes handed to `out`: the header, then each flushed record buffer.
+    written: u64,
+    /// Bytes [`Self::take_written_range`] has already handed on.
+    handed_on: u64,
 }
 
 impl StitchedCoordShardWriter {
@@ -10549,7 +10614,32 @@ impl StitchedCoordShardWriter {
             out,
             record_buffer: Vec::with_capacity(STITCH_COORD_RECORD_WRITE_BUFFER),
             records: 0,
+            written: STITCH_COORD_HEADER_LEN,
+            handed_on: 0,
         })
+    }
+
+    /// The bytes written since the last call, once they have reached the
+    /// file, for [`Writeback`]; `None` if there are none.
+    fn take_written_range(&mut self) -> Result<Option<WrittenRange>, SerialCollationError> {
+        if self.written == self.handed_on {
+            return Ok(None);
+        }
+        // A full record buffer passes straight through `out`, but the header
+        // can still be waiting in its buffer.
+        self.out
+            .flush()
+            .map_err(|source| SerialCollationError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        let range = WrittenRange {
+            fd: self.out.get_ref().as_raw_fd(),
+            offset: self.handed_on,
+            len: self.written - self.handed_on,
+        };
+        self.handed_on = self.written;
+        Ok(Some(range))
     }
 
     fn write_record(&mut self, record: StitchedCoordRecord) -> Result<(), SerialCollationError> {
@@ -10575,6 +10665,7 @@ impl StitchedCoordShardWriter {
                 path: self.path.clone(),
                 source,
             })?;
+        self.written += self.record_buffer.len() as u64;
         self.record_buffer.clear();
         Ok(())
     }
@@ -16734,6 +16825,82 @@ mod parallel_discontinuity_tests {
             check_path_info_files::<31>(keep_open);
             check_path_info_files::<63>(keep_open);
         }
+    }
+
+    /// Writes path records into a few buckets from parallel tasks, enough to
+    /// fill several record buffers in each, with or without early writeback.
+    /// Every record must come back from its own bucket's file. With
+    /// writeback, every range written before the finish (the header and whole
+    /// record buffers) must have been started or left to the closes.
+    fn check_path_record_writeback(early: bool) {
+        const BUCKETS: u64 = 4;
+        const RECORDS_PER_BUCKET: u64 = 300_000;
+        const TASKS_PER_BUCKET: u64 = 100;
+        let dir = scratch_dir(&format!("path-record-writeback-{early}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record = |bucket: u64, i: u64| StitchedCoordRecord {
+            path_id: (bucket << 32) | i,
+            rank: i % 1000,
+            unitig_index: i as u32,
+            reverse: i.is_multiple_of(2),
+            is_cycle: i.is_multiple_of(7),
+        };
+        let pool = pool(8);
+        // A window of one record buffer makes the thread wait on almost
+        // every range.
+        let writeback = early.then(|| Writeback::start(1 << 20).unwrap());
+        let writers = ConcurrentStitchedCoordWriters::new(&dir, BUCKETS as usize, 8, writeback);
+        pool.install(|| {
+            (0..(BUCKETS * TASKS_PER_BUCKET) as usize)
+                .into_par_iter()
+                .with_max_len(1)
+                .try_for_each(|task| {
+                    let task = task as u64;
+                    let bucket = task % BUCKETS;
+                    let records = (task / BUCKETS..RECORDS_PER_BUCKET)
+                        .step_by(TASKS_PER_BUCKET as usize)
+                        .map(|i| record(bucket, i))
+                        .collect::<Vec<_>>();
+                    writers.write_path_records(bucket as usize, &records)
+                })
+        })
+        .unwrap();
+        let (manifest, stats) = writers.finish(&pool).unwrap();
+
+        assert_eq!(manifest.len(), BUCKETS as usize);
+        for entry in &manifest {
+            assert_eq!(entry.records, RECORDS_PER_BUCKET);
+            let mut records = read_stitched_coord_bucket_file(entry).unwrap();
+            records.sort_by_key(|record| record.path_id);
+            let expected = (0..RECORDS_PER_BUCKET)
+                .map(|i| record(entry.bucket_id as u64, i))
+                .collect::<Vec<_>>();
+            assert!(records == expected, "bucket {}", entry.bucket_id);
+        }
+        match stats {
+            None => assert!(!early),
+            Some(stats) => {
+                assert!(early);
+                assert_eq!(stats.errors, 0);
+                // Staging holds at most a few thousand records per worker, so
+                // most of each bucket's 4.8 MB reaches its file before the
+                // finish, in whole 1 MiB record buffers.
+                let ranges = stats.started + stats.left;
+                assert!(ranges >= 3 * BUCKETS, "{stats:?}");
+                assert_eq!(
+                    stats.started_bytes + stats.left_bytes,
+                    ranges * (1 << 20) + BUCKETS * STITCH_COORD_HEADER_LEN,
+                    "{stats:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_records_survive_early_writeback_or_none() {
+        check_path_record_writeback(true);
+        check_path_record_writeback(false);
     }
 
     /// Writes three buckets through the background writer, one of them empty,

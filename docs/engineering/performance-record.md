@@ -4304,7 +4304,7 @@ and waits for it. The kernel writes dirty pages back by itself only once
 they are 30 s old or past `vm.dirty_background_ratio` of memory, about
 100 GB on the node. So the closes after the last partition sent most of the
 5.4 GB at once, over the mount's single NFSv3 connection, on which a 4.3 GB
-`dd` ran at 0.60–0.66 GB/s.
+`dd` ran at 0.66–0.73 GB/s.
 
 On a network filesystem under Linux, a thread now asks the kernel to start
 writing each 1 MiB buffer back as its writer flushes it (`sync_file_range`
@@ -4360,6 +4360,103 @@ expansion, completed.
   limits on Linux, every case built the expected graph with the writeback
   forced on and with it off.
 
+### Coordinate buckets closed in parallel and written back early
+
+The path-info map, the phase after expansion, writes each maximal unitig's
+coordinates and labels into 1,024 buckets, each with a file for the
+coordinates, one for the labels and, in colored builds, one for the colors:
+10.0–10.1 GB in an uncolored build of the 15 Gbp pangenome at k = 63. It then
+finished the buckets one after another. Each closed its files, which on NFS
+waits for a file's dirty pages to reach the server, then reopened its
+coordinate file to write two counts into the header, and closed it again. On
+the node at 192 threads, with the work directory on NFS, the map read and
+wrote for its first 13–15 s, then spent 20–27 s doing neither.
+
+The map now finishes its buckets on its mapping threads, which take them in
+turn, and writes the header's counts through the coordinate file's open
+handle, so each file closes once. A stream opened again after an eviction
+seeks to its end rather than appending, since the header is written in
+place and Linux ignores the offset of a write to a file opened for
+appending.
+
+On a network filesystem under Linux, the early writeback that expansion's
+path records use also covers the buckets. After each batch it takes, a
+writer hands each of its files' newly written stretch, once it reaches
+1 MiB, to the writeback thread, which keeps at most 32 MiB in flight and
+stops before the writers close their files. It runs only when every writer
+stays open, as the map's plan arranges. `CF3_RS_EARLY_WRITEBACK` now
+overrides the choice for both, and `CF3_RS_MCOORD_WRITEBACK=on` or `off` for
+the buckets alone, ahead of it. The log, whose second line is printed either
+way:
+
+```text
+cuttlefish: path-info map starts writing its coordinate buckets back as it writes them, at most 32 MiB in flight: the work directory is on a network filesystem (nfs)
+cuttlefish: path-info map wrote out and closed its 1024 coordinate bucket(s) on 192 thread(s) in 9.201s
+cuttlefish: coordinate-bucket writeback started for 1438 range(s), 1634.9 MB, while mapping; waited 1.426s to keep within the window; 6687 range(s), 7581.0 MB, left to the closes; 0 call(s) refused
+```
+
+or, if some writers cannot stay open, "path-info map leaves its coordinate
+buckets to their closes: only … of their … writers can stay open".
+
+The node's NFS was not available for these runs, so they used an NFS mount
+on the shared host itself. The kernel's NFS server exported a folder on one
+of the host's SSDs, ext4, with `sync`, and the host mounted it over the
+loopback interface with the node's mount options: NFSv3 over one TCP
+connection, 1 MiB reads and writes, `hard`. Three builds ran as full builds
+in two interleaved rounds at 192 threads, with the work directory on the
+mount and the order reversed in the second round: the build before this
+change, this change with the buckets' writeback turned off
+(`CF3_RS_MCOORD_WRITEBACK=off`), and this change as it is. The input stayed
+on the host's SSD, read into the page cache first. Before each run the host
+had a 1-minute load under 16, with other users under 4 cores; during the
+runs other users took 3.3–3.4 cores on average.
+
+| Buckets | Map | Closing the buckets | Full build |
+| --- | ---: | ---: | ---: |
+| finished one after another | 37.36–38.41 s | — | 220.34–223.28 s |
+| closed in parallel, writeback off | 14.16–14.70 s | 10.93–11.34 s | 199.97–200.72 s |
+| closed in parallel, writeback on | 13.00–13.25 s | 9.04–9.20 s | 197.94–199.07 s |
+
+- **The mount reproduces the node's slow map.** Before this change, the map
+  wrote its 10.0 GB into the page cache in 3.5–3.7 s, then finished the
+  buckets one after another for 34.0–34.8 s, at 0.3 cores. Its 37.4–38.4 s
+  match the 37.4–38.5 s it took on the node's NFS, against 3.6–3.8 s on the
+  shared host's SSD at 64 threads.
+- **Closed in parallel,** the 1,024 buckets took 10.9–11.3 s on 192 threads,
+  sending about 10 GB at about 0.9 GB/s, twice what one stream reached: a
+  4 GiB `dd` into the mount, then `sync`, ran at 420 MB/s. The map took 23.2
+  and 23.7 s less in the two rounds, and full builds 23.3 and 19.6 s less.
+- **The writeback** started 1.6–1.7 GB of ranges while the map wrote, and
+  left 7.5–7.6 GB to the closes, which then took 9.0–9.2 s. It waited
+  1.4–1.5 s to keep within its window, which stretched the map's writing from
+  3.3–3.7 s to 4.1–4.5 s. The map took 0.9 and 1.7 s less than with the
+  writeback off, and full builds 0.9 and 2.8 s less. No call was refused.
+- **The mount differs from the node's NFS on the server's side.** The client
+  side is the same: the mount options above, and background writeback
+  thresholds far above the map's 10 GB, so dirty pages wait for a close or
+  the 30 s expiry. The server ran on the host, writing to one SSD and
+  sharing the build's cores and memory, and took 2.5–2.7 cores on average.
+  One stream reached 420 MB/s, against 0.66–0.73 GB/s on the node's NFS. The
+  client kept what it had written in its cache and read only 0.9–1.4 GB back
+  from the server in a whole build, where the map alone read 7.4–10.0 GB
+  back from the node's. So the map wrote for 3.3–4.5 s here, against 13–15 s
+  on the node, and the writeback had less to overlap with. Its effect on the
+  node's NFS is not measured.
+- **Elsewhere the builds took as long.** The reduce, the phase after the
+  map, took 34.9–36.8 s in all three, and local contraction set every run's
+  peak memory, at 45.2–46.1 GiB.
+- **Local storage.** On the shared host's SSD at 64 threads, the map took
+  3.6–3.7 s, as before, and its buckets closed in 0.06–0.07 s, with the
+  writeback forced on and by default.
+- **Graph.** Every build on the mount wrote 185,222,150 unitigs, and the
+  first with the writeback on matched 3.1.0's graph: all 185,222,150
+  strand-normalized unitigs. Full builds with the writeback forced on, at 64
+  threads on the shared host's SSD, gave the same graph as 3.1.0, uncolored
+  and colored, and the colored build had develop's 34,512,347 distinct color
+  sets. Under CI's descriptor limits on Linux, builds by default and with
+  either writeback forced on gave the expected graph, though their small
+  input writes no coordinate bucket.
+
 ### Left as it was
 
 - **The compressed diagonal's walk** stays on one thread, since each chain
@@ -4383,8 +4480,16 @@ expansion, completed.
 - **The path records still buffered after the last partition**, 1.2–1.4 GB
   at 192 threads, are written and their files closed then, which took
   1.2–2.6 s on NFS with the writeback and under 0.2 s on local storage.
-- **The path-info map** of an uncolored build took 37.4–42.9 s on NFS at 192
-  threads, against 3.6–3.8 s on the shared host's SSD at 64 threads. On NFS
-  it read 7.4–10.0 GB from the server and wrote 10.0–10.1 GB.
+- **The path-info map** of an uncolored build took 13.0–13.2 s on the NFS
+  mount at 192 threads, 9.0–9.2 s of it closing its buckets, whose closes
+  sent the 7.5–7.6 GB the writeback had not started. On the shared host's
+  SSD at 64 threads it took 3.6–3.7 s.
+- **The path-info reduce**, the phase after the map, took 34.9–36.8 s on the
+  NFS mount at 192 threads, against 13.9–15.0 s on the shared host's SSD at
+  64 threads. On the mount its workers finished in 13.6–14.7 s, and closing
+  its handle on the output file then took 20.2–23.1 s, with no reads or
+  writes and at most one core busy: on NFS that close sends the server the
+  12.3 GB of FASTA the workers had just written, and waits. On the SSD it
+  took no measurable time.
 - **Discontinuity contraction** still writes the edges it appends under the
   block's lock.

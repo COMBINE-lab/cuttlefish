@@ -32,8 +32,12 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// Environment variable that overrides [`choice`]: `on` or `off`.
+/// Environment variable that overrides [`choice`] wherever a phase writes
+/// back early: `on` or `off`.
 pub(super) const OVERRIDE_VAR: &str = "CF3_RS_EARLY_WRITEBACK";
+/// Overrides [`OVERRIDE_VAR`] for the path-info map's coordinate buckets
+/// alone, for measurement.
+pub(super) const COORDINATE_OVERRIDE_VAR: &str = "CF3_RS_MCOORD_WRITEBACK";
 
 /// A range of an open file that was just written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,13 +161,19 @@ fn run(
 }
 
 /// Whether to write back early, and why: by default on a network filesystem
-/// under Linux, where a close waits on what is left. `value`, from
-/// [`OVERRIDE_VAR`], may say `on` or `off` instead.
-pub(super) fn choice(value: Option<&str>, storage: &scratch_probe::Storage) -> Option<String> {
-    match value.map(str::trim) {
-        Some("on" | "1" | "true") => return Some(format!("{OVERRIDE_VAR}=on")),
-        Some("off" | "0" | "false") => return None,
-        _ => {}
+/// under Linux, where a close waits on what is left. The first of
+/// `overrides`, each an environment variable and its value, that says `on`
+/// or `off` decides instead.
+pub(super) fn choice(
+    overrides: &[(&str, Option<&str>)],
+    storage: &scratch_probe::Storage,
+) -> Option<String> {
+    for &(var, value) in overrides {
+        match value.map(str::trim) {
+            Some("on" | "1" | "true") => return Some(format!("{var}=on")),
+            Some("off" | "0" | "false") => return None,
+            _ => {}
+        }
     }
     (cfg!(target_os = "linux") && storage.kind == scratch_probe::StorageKind::Network).then(|| {
         format!(
@@ -173,10 +183,26 @@ pub(super) fn choice(value: Option<&str>, storage: &scratch_probe::Storage) -> O
     })
 }
 
-/// [`choice`] for files under `dir`.
+/// [`choice`] for expansion's path records, under `dir`.
 pub(super) fn choice_for(dir: &Path) -> Option<String> {
     let value = std::env::var(OVERRIDE_VAR).ok();
-    choice(value.as_deref(), &scratch_probe::classify(dir))
+    choice(
+        &[(OVERRIDE_VAR, value.as_deref())],
+        &scratch_probe::classify(dir),
+    )
+}
+
+/// [`choice`] for the path-info map's coordinate buckets, under `dir`.
+pub(super) fn coordinate_choice_for(dir: &Path) -> Option<String> {
+    let coordinate = std::env::var(COORDINATE_OVERRIDE_VAR).ok();
+    let general = std::env::var(OVERRIDE_VAR).ok();
+    choice(
+        &[
+            (COORDINATE_OVERRIDE_VAR, coordinate.as_deref()),
+            (OVERRIDE_VAR, general.as_deref()),
+        ],
+        &scratch_probe::classify(dir),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -229,19 +255,57 @@ mod tests {
     #[test]
     fn choice_follows_the_override_then_the_storage() {
         use scratch_probe::StorageKind::{Local, Network};
-        let on_network = choice(None, &storage(Network));
+        let general = |value| [(OVERRIDE_VAR, value)];
+        let on_network = choice(&general(None), &storage(Network));
         assert_eq!(on_network.is_some(), cfg!(target_os = "linux"));
         if let Some(reason) = on_network {
             assert!(reason.contains("network filesystem (nfs)"), "{reason}");
         }
-        assert_eq!(choice(None, &storage(Local)), None);
-        assert_eq!(choice(Some("maybe"), &storage(Local)), None);
+        assert_eq!(choice(&general(None), &storage(Local)), None);
+        assert_eq!(choice(&general(Some("maybe")), &storage(Local)), None);
         for value in ["on", "1", "true", " on "] {
-            assert!(choice(Some(value), &storage(Local)).is_some(), "{value}");
+            assert_eq!(
+                choice(&general(Some(value)), &storage(Local)).as_deref(),
+                Some("CF3_RS_EARLY_WRITEBACK=on"),
+                "{value}"
+            );
         }
         for value in ["off", "0", "false"] {
-            assert_eq!(choice(Some(value), &storage(Network)), None, "{value}");
+            assert_eq!(
+                choice(&general(Some(value)), &storage(Network)),
+                None,
+                "{value}"
+            );
         }
+
+        // The coordinate buckets' own setting comes first; without one, or
+        // with one that says neither, the general setting decides.
+        let both = |coordinate, general| {
+            [
+                (COORDINATE_OVERRIDE_VAR, coordinate),
+                (OVERRIDE_VAR, general),
+            ]
+        };
+        assert_eq!(
+            choice(&both(Some("off"), Some("on")), &storage(Local)),
+            None
+        );
+        assert_eq!(
+            choice(&both(Some("on"), Some("off")), &storage(Local)).as_deref(),
+            Some("CF3_RS_MCOORD_WRITEBACK=on")
+        );
+        assert_eq!(
+            choice(&both(None, Some("on")), &storage(Local)).as_deref(),
+            Some("CF3_RS_EARLY_WRITEBACK=on")
+        );
+        assert_eq!(
+            choice(&both(Some("maybe"), Some("off")), &storage(Network)),
+            None
+        );
+        assert_eq!(
+            choice(&both(None, None), &storage(Network)).is_some(),
+            cfg!(target_os = "linux")
+        );
     }
 
     fn temp_file(name: &str, bytes: usize) -> (std::path::PathBuf, std::fs::File) {

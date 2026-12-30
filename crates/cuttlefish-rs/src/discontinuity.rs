@@ -6732,7 +6732,6 @@ const STITCH_COORD_HEADER_LEN: u64 = 32;
 /// [`MAX_PATH_RANK`], which the materialized record can hold.
 const STITCH_PATH_INFO_RECORD_LEN: u64 = 16;
 const STITCH_COORD_RECORD_LEN: u64 = 24;
-const MATERIALIZED_STITCH_COORD_SHARD_WRITE_BUFFER: usize = 16 * 1024;
 const FINAL_UNITIG_BUCKET_WRITE_BUFFER: usize = 128 * 1024;
 const STITCH_COORD_SHARD_WRITE_BUFFER: usize = 1024 * 1024;
 const STITCH_COORD_RECORD_WRITE_BUFFER: usize = 1024 * 1024;
@@ -6747,6 +6746,12 @@ const PATH_RECORD_WRITEBACK_WINDOW: u64 = 32 * STITCH_COORD_RECORD_WRITE_BUFFER 
 /// 3000: at 1 MiB it held about 3 GB at the colored map peak regardless of
 /// thread count.
 const MATERIALIZED_SHARD_STREAM_BUFFER: usize = 128 * 1024;
+/// Bytes a materialized shard stream gathers before the map hands them to
+/// [`Writeback`]: a call per mebibyte rather than per stream buffer.
+const MATERIALIZED_WRITEBACK_RANGE: u64 = 1024 * 1024;
+/// Bytes of the map's coordinate buckets in flight to the server at once,
+/// when [`Writeback`] sends them early: as for expansion's path records.
+const MATERIALIZED_WRITEBACK_WINDOW: u64 = PATH_RECORD_WRITEBACK_WINDOW;
 
 fn materialized_shard_stream_buffer() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -7924,6 +7929,8 @@ fn map_external_cpp_path_info_buckets_to_max_unitig_buckets<const K: usize>(
         max_unitig_bucket_count,
         open_writer_limit,
         !colored,
+        coordinate_bucket_writeback(coord_dir, max_unitig_bucket_count, open_writer_limit),
+        mapping_threads,
     );
     let mut phantom_writers =
         SharedMaterializedBatch::new(&shared_writers, max_unitig_bucket_count);
@@ -9406,12 +9413,17 @@ impl MaterializedRecordSink for MaterializedStitchedCoordShardWriters<'_> {
 }
 
 struct SharedMaterializedWriters<'a> {
+    /// Early writeback of the writers' streams. Declared first, so a drop
+    /// stops it before the writers' files close.
+    writeback: Option<Writeback>,
     coord_dir: &'a Path,
     /// Write uncolored shards with the narrow record layout.
     narrow: bool,
     writers: Vec<Mutex<Option<MaterializedStitchedCoordShardWriter>>>,
     retained: Vec<Mutex<Vec<PendingMaterializedBucket>>>,
     open_cache: Mutex<OpenMaterializedWriterCache>,
+    /// Threads that finish the writers.
+    finish_workers: usize,
 }
 
 struct OpenMaterializedWriterCache {
@@ -9543,17 +9555,29 @@ struct PendingMaterializedBucket {
 }
 
 impl<'a> SharedMaterializedWriters<'a> {
-    fn new(coord_dir: &'a Path, bucket_count: usize, open_limit: usize, narrow: bool) -> Self {
+    /// `writeback` is kept only if every writer can stay open: an evicted
+    /// writer's descriptor could be reused while its ranges wait in the queue.
+    fn new(
+        coord_dir: &'a Path,
+        bucket_count: usize,
+        open_limit: usize,
+        narrow: bool,
+        writeback: Option<Writeback>,
+        finish_workers: usize,
+    ) -> Self {
+        let limit = open_limit.clamp(1, bucket_count.max(1));
         Self {
+            writeback: writeback.filter(|_| limit >= bucket_count),
             coord_dir,
             narrow,
             writers: (0..bucket_count).map(|_| Mutex::new(None)).collect(),
             retained: (0..bucket_count).map(|_| Mutex::new(Vec::new())).collect(),
             open_cache: Mutex::new(OpenMaterializedWriterCache {
                 open: 0,
-                limit: open_limit.clamp(1, bucket_count.max(1)),
+                limit,
                 eviction_cursor: 0,
             }),
+            finish_workers: finish_workers.max(1),
         }
     }
 
@@ -9641,21 +9665,60 @@ impl<'a> SharedMaterializedWriters<'a> {
         self.ensure_writer_open(bucket_id, &mut writer)?;
         let writer = writer.as_mut().expect("global writer was just created");
         writer.write_pending_batch(batch)?;
+        if let Some(writeback) = &self.writeback {
+            writer.take_written_ranges(MATERIALIZED_WRITEBACK_RANGE, |range| {
+                writeback.queue(range);
+            });
+        }
         Ok(())
     }
 
     fn finish(self) -> Result<MaterializedStitchedCoordBuckets, SerialCollationError> {
-        let mut manifest = Vec::new();
-        for writer in self.writers {
-            if let Some(writer) = writer
-                .into_inner()
-                .map_err(|_| SerialCollationError::WorkerPanic)?
-            {
-                manifest.push(writer.finish()?);
-            }
+        self.finish_reporting().map(|(buckets, _)| buckets)
+    }
+
+    /// [`Self::finish`], also returning what early writeback did, if it ran.
+    fn finish_reporting(
+        self,
+    ) -> Result<(MaterializedStitchedCoordBuckets, Option<WritebackStats>), SerialCollationError>
+    {
+        let Self {
+            writeback,
+            writers,
+            retained,
+            finish_workers,
+            ..
+        } = self;
+        // The closes below end the descriptors that queued ranges name.
+        let writeback = writeback.map(Writeback::finish);
+        let writers = writers
+            .into_iter()
+            .map(|writer| {
+                writer
+                    .into_inner()
+                    .map_err(|_| SerialCollationError::WorkerPanic)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let buckets = writers.iter().flatten().count();
+        let workers = finish_workers.min(buckets).max(1);
+        let finish_started = Instant::now();
+        let manifest = finish_materialized_shard_writers(writers, workers)?;
+        eprintln!(
+            "cuttlefish: path-info map wrote out and closed its {buckets} coordinate bucket(s) on {workers} thread(s) in {:.3}s",
+            finish_started.elapsed().as_secs_f64()
+        );
+        if let Some(stats) = writeback {
+            eprintln!(
+                "cuttlefish: coordinate-bucket writeback started for {} range(s), {:.1} MB, while mapping; waited {:.3}s to keep within the window; {} range(s), {:.1} MB, left to the closes; {} call(s) refused",
+                stats.started,
+                stats.started_bytes as f64 / 1e6,
+                stats.waited.as_secs_f64(),
+                stats.left,
+                stats.left_bytes as f64 / 1e6,
+                stats.errors
+            );
         }
-        let retained = self
-            .retained
+        let retained = retained
             .into_iter()
             .map(|bucket| {
                 bucket
@@ -9663,13 +9726,84 @@ impl<'a> SharedMaterializedWriters<'a> {
                     .map_err(|_| SerialCollationError::WorkerPanic)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(MaterializedStitchedCoordBuckets { manifest, retained })
+        Ok((
+            MaterializedStitchedCoordBuckets { manifest, retained },
+            writeback,
+        ))
     }
 }
 
 struct MaterializedStitchedCoordBuckets {
     manifest: Vec<MaterializedStitchedCoordBucketEntry>,
     retained: Vec<Vec<PendingMaterializedBucket>>,
+}
+
+/// Starts early writeback for the map's coordinate buckets where it is
+/// chosen, and says so. Not when some writers must be evicted: see
+/// [`SharedMaterializedWriters::new`].
+fn coordinate_bucket_writeback(
+    coord_dir: &Path,
+    buckets: usize,
+    open_writers: usize,
+) -> Option<Writeback> {
+    let reason = writeback::coordinate_choice_for(coord_dir)?;
+    if open_writers < buckets {
+        eprintln!(
+            "cuttlefish: path-info map leaves its coordinate buckets to their closes: only {open_writers} of their {buckets} writers can stay open ({reason})"
+        );
+        return None;
+    }
+    let started = Writeback::start(MATERIALIZED_WRITEBACK_WINDOW)?;
+    eprintln!(
+        "cuttlefish: path-info map starts writing its coordinate buckets back as it writes them, at most {} MiB in flight: {reason}",
+        MATERIALIZED_WRITEBACK_WINDOW >> 20
+    );
+    Some(started)
+}
+
+/// Finishes the writers on `workers` threads: on NFS each close waits for its
+/// file's writes to reach the server. The manifest keeps the writers' order.
+fn finish_materialized_shard_writers(
+    writers: Vec<Option<MaterializedStitchedCoordShardWriter>>,
+    workers: usize,
+) -> Result<Vec<MaterializedStitchedCoordBucketEntry>, SerialCollationError> {
+    let slots = writers.into_iter().map(Mutex::new).collect::<Vec<_>>();
+    let next = AtomicUsize::new(0);
+    let finished = std::thread::scope(|scope| {
+        let handles = (0..workers.max(1))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut finished = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(index) else {
+                            break;
+                        };
+                        let writer = slot
+                            .lock()
+                            .map_err(|_| SerialCollationError::WorkerPanic)?
+                            .take();
+                        if let Some(writer) = writer {
+                            finished.push((index, writer.finish()?));
+                        }
+                    }
+                    Ok::<_, SerialCollationError>(finished)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| SerialCollationError::WorkerPanic)
+                    .and_then(|finished| finished)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut finished = finished.into_iter().flatten().collect::<Vec<_>>();
+    finished.sort_unstable_by_key(|&(index, _)| index);
+    Ok(finished.into_iter().map(|(_, entry)| entry).collect())
 }
 
 struct SharedMaterializedBatch<'a, 'b> {
@@ -9889,10 +10023,10 @@ struct MaterializedStitchedCoordShardWriter {
     label_path: PathBuf,
     color_path: PathBuf,
     /// Records after the raw 32-byte header, lz4-blocked.
-    coord_out: Option<Lz4BlockWriter<File>>,
-    label_out: Option<BufWriter<File>>,
+    coord_out: Option<Lz4BlockWriter<CountedFile>>,
+    label_out: Option<BufWriter<CountedFile>>,
     /// Color runs, lz4-blocked.
-    color_out: Option<Lz4BlockWriter<File>>,
+    color_out: Option<Lz4BlockWriter<CountedFile>>,
     record_buffer: Vec<u8>,
     records: u64,
     /// Bytes of packed labels written so far (`pack_2bit_extend`); record
@@ -9903,6 +10037,87 @@ struct MaterializedStitchedCoordShardWriter {
     /// Drop the unused color fields from each record on disk.
     narrow: bool,
     narrow_buffer: Vec<u8>,
+}
+
+/// A file that a materialized shard writer fills front to back. It counts the
+/// bytes handed to it, so the writer can name each stretch it has written for
+/// early writeback.
+struct CountedFile {
+    file: File,
+    /// Offset just past the last byte written.
+    written: u64,
+    /// Offset up to which stretches were handed on.
+    handed_on: u64,
+}
+
+impl CountedFile {
+    /// A file whose next byte goes at `offset`.
+    fn at(file: File, offset: u64) -> Self {
+        Self {
+            file,
+            written: offset,
+            handed_on: offset,
+        }
+    }
+
+    /// The stretch written since the last one taken, once it is at least
+    /// `min_len` bytes long.
+    fn take_written(&mut self, min_len: u64) -> Option<WrittenRange> {
+        let len = self.written - self.handed_on;
+        if len == 0 || len < min_len {
+            return None;
+        }
+        let range = WrittenRange {
+            fd: self.file.as_raw_fd(),
+            offset: self.handed_on,
+            len,
+        };
+        self.handed_on = self.written;
+        Some(range)
+    }
+}
+
+impl Write for CountedFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn write_vectored(&mut self, bytes: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let written = self.file.write_vectored(bytes)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Opens a shard stream to write after what it holds, creating it if asked.
+/// Not to append: `finish` writes the coordinate header's counts in place,
+/// and Linux ignores a positioned write's offset in a file opened to append.
+fn open_shard_stream_at_end(
+    path: &Path,
+    create: bool,
+) -> Result<CountedFile, SerialCollationError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+        .map_err(|source| SerialCollationError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let end = file
+        .seek(SeekFrom::End(0))
+        .map_err(|source| SerialCollationError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(CountedFile::at(file, end))
 }
 
 #[inline]
@@ -9957,8 +10172,10 @@ impl MaterializedStitchedCoordShardWriter {
                 path: coord_path.clone(),
                 source,
             })?;
-        let coord_out =
-            Lz4BlockWriter::with_block_bytes(coord_file, materialized_shard_block_bytes());
+        let coord_out = Lz4BlockWriter::with_block_bytes(
+            CountedFile::at(coord_file, STITCH_COORD_HEADER_LEN),
+            materialized_shard_block_bytes(),
+        );
         Ok(Self {
             bucket_id,
             coord_path,
@@ -9967,7 +10184,7 @@ impl MaterializedStitchedCoordShardWriter {
             coord_out: Some(coord_out),
             label_out: Some(BufWriter::with_capacity(
                 materialized_shard_stream_buffer(),
-                label_file,
+                CountedFile::at(label_file, 0),
             )),
             color_out: None,
             record_buffer: Vec::with_capacity(materialized_shard_stream_buffer()),
@@ -9986,45 +10203,49 @@ impl MaterializedStitchedCoordShardWriter {
 
     fn ensure_open(&mut self) -> Result<(), SerialCollationError> {
         if self.coord_out.is_none() {
-            let coord_file = OpenOptions::new()
-                .append(true)
-                .open(&self.coord_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.coord_path.clone(),
-                    source,
-                })?;
             self.coord_out = Some(Lz4BlockWriter::with_block_bytes(
-                coord_file,
+                open_shard_stream_at_end(&self.coord_path, false)?,
                 materialized_shard_block_bytes(),
             ));
         }
         if self.label_out.is_none() {
-            let label_file = OpenOptions::new()
-                .append(true)
-                .open(&self.label_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.label_path.clone(),
-                    source,
-                })?;
             self.label_out = Some(BufWriter::with_capacity(
                 materialized_shard_stream_buffer(),
-                label_file,
+                open_shard_stream_at_end(&self.label_path, false)?,
             ));
         }
         if self.color_runs != 0 && self.color_out.is_none() {
-            let color_file = OpenOptions::new()
-                .append(true)
-                .open(&self.color_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.color_path.clone(),
-                    source,
-                })?;
-            self.color_out = Some(Lz4BlockWriter::with_block_bytes(
-                color_file,
-                materialized_shard_block_bytes(),
-            ));
+            self.open_color_stream(false)?;
         }
         Ok(())
+    }
+
+    fn open_color_stream(&mut self, create: bool) -> Result<(), SerialCollationError> {
+        self.color_out = Some(Lz4BlockWriter::with_block_bytes(
+            open_shard_stream_at_end(&self.color_path, create)?,
+            materialized_shard_block_bytes(),
+        ));
+        Ok(())
+    }
+
+    /// Hands `queue` each open stream's stretch written since the last call,
+    /// once it is at least `min_len` bytes long.
+    fn take_written_ranges(&mut self, min_len: u64, mut queue: impl FnMut(WrittenRange)) {
+        let coord = self
+            .coord_out
+            .as_mut()
+            .and_then(|out| out.get_mut().take_written(min_len));
+        let label = self
+            .label_out
+            .as_mut()
+            .and_then(|out| out.get_mut().take_written(min_len));
+        let color = self
+            .color_out
+            .as_mut()
+            .and_then(|out| out.get_mut().take_written(min_len));
+        for range in [coord, label, color].into_iter().flatten() {
+            queue(range);
+        }
     }
 
     fn write_record(
@@ -10090,18 +10311,7 @@ impl MaterializedStitchedCoordShardWriter {
         let count = u32::try_from(colors.len())
             .map_err(|_| SerialCollationError::MalformedCoordBucket(self.color_path.clone()))?;
         if self.color_out.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.color_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.color_path.clone(),
-                    source,
-                })?;
-            self.color_out = Some(Lz4BlockWriter::with_block_bytes(
-                file,
-                materialized_shard_block_bytes(),
-            ));
+            self.open_color_stream(true)?;
         }
         let color_out = self
             .color_out
@@ -10173,18 +10383,7 @@ impl MaterializedStitchedCoordShardWriter {
             })?;
         if !batch.colors.is_empty() {
             if self.color_out.is_none() {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.color_path)
-                    .map_err(|source| SerialCollationError::Io {
-                        path: self.color_path.clone(),
-                        source,
-                    })?;
-                self.color_out = Some(Lz4BlockWriter::with_block_bytes(
-                    file,
-                    materialized_shard_block_bytes(),
-                ));
+                self.open_color_stream(true)?;
             }
             let color_out = self
                 .color_out
@@ -10261,31 +10460,26 @@ impl MaterializedStitchedCoordShardWriter {
     }
 
     fn finish(mut self) -> Result<MaterializedStitchedCoordBucketEntry, SerialCollationError> {
-        self.flush_and_close()?;
-        let mut coord_out = BufWriter::with_capacity(
-            MATERIALIZED_STITCH_COORD_SHARD_WRITE_BUFFER,
-            OpenOptions::new()
+        self.flush_record_buffer()?;
+        let mut counts = [0u8; 16];
+        counts[..8].copy_from_slice(&self.records.to_le_bytes());
+        counts[8..].copy_from_slice(&self.label_bytes.to_le_bytes());
+        // The header's counts go in through the open handle, so the file is
+        // closed once. A writer evicted earlier opens it again for them.
+        let counted = match self.coord_out.take() {
+            Some(mut coord_out) => coord_out
+                .flush()
+                .and_then(|()| coord_out.get_ref().file.write_all_at(&counts, 16)),
+            None => OpenOptions::new()
                 .write(true)
                 .open(&self.coord_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.coord_path.clone(),
-                    source,
-                })?,
-        );
-        coord_out
-            .seek(SeekFrom::Start(16))
-            .map_err(|source| SerialCollationError::Io {
-                path: self.coord_path.clone(),
-                source,
-            })?;
-        coord_out
-            .write_all(&self.records.to_le_bytes())
-            .and_then(|_| coord_out.write_all(&self.label_bytes.to_le_bytes()))
-            .and_then(|_| coord_out.flush())
-            .map_err(|source| SerialCollationError::Io {
-                path: self.coord_path.clone(),
-                source,
-            })?;
+                .and_then(|file| file.write_all_at(&counts, 16)),
+        };
+        counted.map_err(|source| SerialCollationError::Io {
+            path: self.coord_path.clone(),
+            source,
+        })?;
+        self.flush_and_close()?;
         Ok(MaterializedStitchedCoordBucketEntry {
             bucket_id: self.bucket_id,
             records: self.records,
@@ -15795,6 +15989,219 @@ mod materialized_record_tests {
         );
 
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A record's label: `len` bases drawn from its path id.
+    fn coordinate_bucket_label(path_id: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|base| b"ACGT"[((path_id >> (base % 61)) as usize + base) % 4])
+            .collect()
+    }
+
+    /// Writes `records_per_task` records into every one of `buckets`
+    /// coordinate buckets from each of four tasks, finishes the writers and
+    /// checks that every bucket loads exactly its records and labels, from
+    /// its files and retained tails. Returns the writeback's counts and the
+    /// bytes in the buckets' files.
+    fn check_shared_coordinate_buckets(
+        name: &str,
+        buckets: usize,
+        open_limit: usize,
+        finish_workers: usize,
+        records_per_task: u64,
+        label_len: usize,
+        writeback: Option<Writeback>,
+    ) -> (Option<WritebackStats>, u64) {
+        const TASKS: u64 = 4;
+        let directory = std::env::temp_dir().join(format!(
+            "cf3-coordinate-buckets-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let shared = SharedMaterializedWriters::new(
+            &directory,
+            buckets,
+            open_limit,
+            true,
+            writeback,
+            finish_workers,
+        );
+        let path_id = |task: u64, index: u64, bucket: usize| {
+            ((task * records_per_task + index) * buckets as u64 + bucket as u64) * 2 + 1
+        };
+        std::thread::scope(|scope| {
+            for task in 0..TASKS {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let mut batch = SharedMaterializedBatch::new(shared, buckets);
+                    for index in 0..records_per_task {
+                        for bucket in 0..buckets {
+                            let path_id = path_id(task, index, bucket);
+                            let record = StitchedCoordRecord {
+                                path_id,
+                                rank: index,
+                                unitig_index: 0,
+                                reverse: index % 3 == 0,
+                                is_cycle: false,
+                            };
+                            let label =
+                                coordinate_bucket_label(path_id, label_len + index as usize % 7);
+                            batch
+                                .write_materialized_record(bucket, &record, &label)
+                                .unwrap();
+                        }
+                    }
+                    batch.finish().unwrap();
+                });
+            }
+        });
+        let (materialized, stats) = shared.finish_reporting().unwrap();
+        // Before loading, which removes the files it has read.
+        let file_bytes = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+
+        assert!(
+            materialized
+                .manifest
+                .windows(2)
+                .all(|pair| pair[0].bucket_id < pair[1].bucket_id),
+            "the manifest keeps the buckets' order"
+        );
+        for bucket in 0..buckets {
+            let group = materialized
+                .manifest
+                .iter()
+                .filter(|entry| entry.bucket_id == bucket)
+                .cloned()
+                .collect::<Vec<_>>();
+            let loaded = load_materialized_stitched_coord_bucket_file_group_with_tails(
+                &group,
+                &materialized.retained[bucket],
+            )
+            .unwrap();
+            let mut found = loaded
+                .records
+                .iter()
+                .map(|record| {
+                    let mut label = Vec::new();
+                    crate::dna::unpack_2bit_extend(
+                        &mut label,
+                        &loaded.labels[record.label_offset() as usize..],
+                        record.label_len as usize,
+                    );
+                    (record.path_id, record.rank(), record.reverse(), label)
+                })
+                .collect::<Vec<_>>();
+            found.sort_unstable();
+            let mut expected = (0..TASKS)
+                .flat_map(|task| (0..records_per_task).map(move |index| (task, index)))
+                .map(|(task, index)| {
+                    let path_id = path_id(task, index, bucket);
+                    let label = coordinate_bucket_label(path_id, label_len + index as usize % 7);
+                    (path_id, index as u32, index % 3 == 0, label)
+                })
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            assert_eq!(found.len(), expected.len(), "bucket {bucket}");
+            assert!(found == expected, "bucket {bucket} loads what was written");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        (stats, file_bytes)
+    }
+
+    #[test]
+    fn counted_file_hands_on_contiguous_stretches() {
+        let path = std::env::temp_dir().join(format!(
+            "cf3-counted-file-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut counted = CountedFile::at(File::create(&path).unwrap(), STITCH_COORD_HEADER_LEN);
+        assert_eq!(counted.take_written(0), None);
+        counted.write_all(&[1; 100]).unwrap();
+        assert_eq!(counted.take_written(101), None, "short of the minimum");
+        let first = counted.take_written(100).unwrap();
+        assert_eq!((first.offset, first.len), (STITCH_COORD_HEADER_LEN, 100));
+        assert_eq!(first.fd, counted.file.as_raw_fd());
+        let pair = [
+            std::io::IoSlice::new(&[2; 10]),
+            std::io::IoSlice::new(&[3; 20]),
+        ];
+        assert_eq!(counted.write_vectored(&pair).unwrap(), 30);
+        let second = counted.take_written(1).unwrap();
+        assert_eq!(
+            (second.offset, second.len),
+            (STITCH_COORD_HEADER_LEN + 100, 30)
+        );
+        assert_eq!(counted.take_written(0), None, "nothing new");
+        drop(counted);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shared_coordinate_buckets_finish_in_parallel() {
+        // Every writer open, finished on four threads and on one; and three
+        // writers open for sixteen buckets, so writers are evicted and
+        // reopened, and some finish without an open coordinate file.
+        for (name, open_limit, finish_workers) in
+            [("open", 16, 4), ("serial", 16, 1), ("evicting", 3, 4)]
+        {
+            let (stats, _) = check_shared_coordinate_buckets(
+                name,
+                16,
+                open_limit,
+                finish_workers,
+                400,
+                40,
+                None,
+            );
+            assert_eq!(stats, None);
+        }
+    }
+
+    #[test]
+    fn coordinate_buckets_survive_early_writeback() {
+        // Labels of about 1,000 bases fill about 5 MB per bucket, so each
+        // bucket's label stream hands on several whole ranges.
+        let (stats, file_bytes) = check_shared_coordinate_buckets(
+            "writeback",
+            2,
+            2,
+            2,
+            5_000,
+            1_000,
+            Writeback::start(1 << 20),
+        );
+        let stats = stats.expect("the writeback ran");
+        assert_eq!(stats.errors, 0);
+        assert!(stats.started + stats.left >= 2 * 4, "{stats:?}");
+        // Each of the four streams, two per bucket, keeps back at most a
+        // range short of a mebibyte and its stream buffer, and the
+        // coordinate file its header.
+        let handed_on = stats.started_bytes + stats.left_bytes;
+        let kept_back = 4
+            * (MATERIALIZED_WRITEBACK_RANGE + MATERIALIZED_SHARD_STREAM_BUFFER as u64)
+            + 2 * STITCH_COORD_HEADER_LEN;
+        assert!(handed_on <= file_bytes, "{stats:?}, {file_bytes} bytes");
+        assert!(
+            handed_on + kept_back >= file_bytes,
+            "{stats:?}, {file_bytes} bytes"
+        );
+
+        // With writers evicted, the writeback is dropped rather than queued.
+        let (stats, _) = check_shared_coordinate_buckets(
+            "writeback-evicting",
+            4,
+            2,
+            2,
+            50,
+            40,
+            Writeback::start(1 << 20),
+        );
+        assert_eq!(stats, None);
     }
 
     #[test]

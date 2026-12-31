@@ -4398,7 +4398,7 @@ cuttlefish: coordinate-bucket writeback started for 1438 range(s), 1634.9 MB, wh
 or, if some writers cannot stay open, "path-info map leaves its coordinate
 buckets to their closes: only … of their … writers can stay open".
 
-The node's NFS was not available for these runs, so they used an NFS mount
+The node's NFS was not available at first, so these runs used an NFS mount
 on the shared host itself. The kernel's NFS server exported a folder on one
 of the host's SSDs, ext4, with `sync`, and the host mounted it over the
 loopback interface with the node's mount options: NFSv3 over one TCP
@@ -4420,28 +4420,28 @@ runs other users took 3.3–3.4 cores on average.
 - **The mount reproduces the node's slow map.** Before this change, the map
   wrote its 10.0 GB into the page cache in 3.5–3.7 s, then finished the
   buckets one after another for 34.0–34.8 s, at 0.3 cores. Its 37.4–38.4 s
-  match the 37.4–38.5 s it took on the node's NFS, against 3.6–3.8 s on the
-  shared host's SSD at 64 threads.
+  fall within the 37.4–43.7 s it took on the node's NFS, against 3.6–3.8 s
+  on the shared host's SSD at 64 threads.
 - **Closed in parallel,** the 1,024 buckets took 10.9–11.3 s on 192 threads,
   sending about 10 GB at about 0.9 GB/s, twice what one stream reached: a
   4 GiB `dd` into the mount, then `sync`, ran at 420 MB/s. The map took 23.2
   and 23.7 s less in the two rounds, and full builds 23.3 and 19.6 s less.
 - **The writeback** started 1.6–1.7 GB of ranges while the map wrote, and
-  left 7.5–7.6 GB to the closes, which then took 9.0–9.2 s. It waited
-  1.4–1.5 s to keep within its window, which stretched the map's writing from
-  3.3–3.7 s to 4.1–4.5 s. The map took 0.9 and 1.7 s less than with the
-  writeback off, and full builds 0.9 and 2.8 s less. No call was refused.
+  left 7.5–7.6 GB to the closes, which then took 9.0–9.2 s. Its thread
+  waited 1.4–1.5 s in all on ranges in flight; the writers do not wait for
+  it, but the map's writing took 4.1–4.5 s, against 3.3–3.7 s with the
+  writeback off. The map took 0.9 and 1.7 s less than with the writeback
+  off, and full builds 0.9 and 2.8 s less. No call was refused.
 - **The mount differs from the node's NFS on the server's side.** The client
   side is the same: the mount options above, and background writeback
   thresholds far above the map's 10 GB, so dirty pages wait for a close or
   the 30 s expiry. The server ran on the host, writing to one SSD and
   sharing the build's cores and memory, and took 2.5–2.7 cores on average.
-  One stream reached 420 MB/s, against 0.66–0.73 GB/s on the node's NFS. The
+  One stream reached 420 MB/s, against 0.66–0.84 GB/s on the node's NFS. The
   client kept what it had written in its cache and read only 0.9–1.4 GB back
-  from the server in a whole build, where the map alone read 7.4–10.0 GB
-  back from the node's. So the map wrote for 3.3–4.5 s here, against 13–15 s
-  on the node, and the writeback had less to overlap with. Its effect on the
-  node's NFS is not measured.
+  from the server in a whole build, where the map alone read 6.7–10.0 GB
+  back from the node's. So the map wrote for 3.3–4.5 s here, against
+  10.4–16.0 s on the node.
 - **Elsewhere the builds took as long.** The reduce, the phase after the
   map, took 34.9–36.8 s in all three, and local contraction set every run's
   peak memory, at 45.2–46.1 GiB.
@@ -4456,6 +4456,39 @@ runs other users took 3.3–3.4 cores on average.
   sets. Under CI's descriptor limits on Linux, builds by default and with
   either writeback forced on gave the expected graph, though their small
   input writes no coordinate bucket.
+
+Once the node's NFS was back, the same three builds ran there as full
+builds, in two rounds at 192 threads with the order reversed in the second,
+the work directory on NFS and the input on the node's SSD, read into the
+page cache first. The node ran nothing else. Before the runs, a 4 GiB `dd`
+onto the node's NFS, then `sync`, ran at 0.84 GB/s, and a 1 GiB one before
+each run at 0.65–0.85 GB/s.
+
+| Buckets | Map | Closing the buckets | Full build |
+| --- | ---: | ---: | ---: |
+| finished one after another | 38.60–43.72 s | — | 192.45–193.85 s |
+| closed in parallel, writeback off | 18.37–20.07 s | 8.15–9.05 s | 162.28–166.19 s |
+| closed in parallel, writeback on | 18.69–19.23 s | 5.94–7.24 s | 157.86–160.32 s |
+
+- **Before this change**, the map read and wrote for 10.8–16.0 s, then
+  finished the buckets one after another for 27.8–27.9 s, at 0.1–0.2 cores.
+- **Closed in parallel,** the buckets took 8.2–9.0 s, and the map 25.4 and
+  18.5 s less in the two rounds.
+- **The writeback** started 1.8–2.8 GB of ranges while the map wrote, and
+  left 6.4–7.5 GB to the closes, which then took 5.9–7.2 s; its thread
+  waited 4.7–5.2 s in all on ranges in flight. But the map's writing took
+  12.3–12.8 s, against 10.4–11.1 s with the writeback off, so the map took
+  as long: 0.3 s more and 0.8 s less in the two rounds. In every build the
+  map read 13.0 GB, 6.7–7.7 GB of it from the server, over the connection
+  the writeback shares; whether that slowed its writing is not measured.
+- **Full builds** took 34.6 and 33.5 s less than before this change in the
+  two rounds: 25.0 and 19.4 s in the map, 4.2 and 0.8 s in the reduce after
+  it, and 5.3 and 13.5 s in the phases before the map, which the change does
+  not touch and which took 115.7–130.0 s across the six builds. The map and
+  the reduce together took 41.3–43.1 s, against 63.2–70.5 s before this
+  change and 41.7–45.9 s with the writeback off.
+- **Memory and graph.** Local contraction set every run's peak, at
+  49.1–50.0 GiB, and every build wrote 185,222,150 unitigs.
 
 ### Left as it was
 
@@ -4480,16 +4513,19 @@ runs other users took 3.3–3.4 cores on average.
 - **The path records still buffered after the last partition**, 1.2–1.4 GB
   at 192 threads, are written and their files closed then, which took
   1.2–2.6 s on NFS with the writeback and under 0.2 s on local storage.
-- **The path-info map** of an uncolored build took 13.0–13.2 s on the NFS
-  mount at 192 threads, 9.0–9.2 s of it closing its buckets, whose closes
-  sent the 7.5–7.6 GB the writeback had not started. On the shared host's
-  SSD at 64 threads it took 3.6–3.7 s.
-- **The path-info reduce**, the phase after the map, took 34.9–36.8 s on the
-  NFS mount at 192 threads, against 13.9–15.0 s on the shared host's SSD at
-  64 threads. On the mount its workers finished in 13.6–14.7 s, and closing
-  its handle on the output file then took 20.2–23.1 s, with no reads or
-  writes and at most one core busy: on NFS that close sends the server the
-  12.3 GB of FASTA the workers had just written, and waits. On the SSD it
-  took no measurable time.
+- **The path-info map** of an uncolored build took 18.7–19.2 s on the
+  node's NFS and 13.0–13.2 s on the NFS mount, at 192 threads, of which
+  closing its buckets took 5.9–7.2 s and 9.0–9.2 s: the closes sent the
+  6.4–7.6 GB the writeback had not started. On the node it also read
+  7.3–7.7 GB back from the server as it wrote. On the shared host's SSD at
+  64 threads it took 3.6–3.7 s.
+- **The path-info reduce**, the phase after the map, took 22.6–23.8 s on the
+  node's NFS and 34.9–36.8 s on the NFS mount, at 192 threads, against
+  13.9–15.0 s on the shared host's SSD at 64 threads. Its workers finished
+  in 12.5–13.4 s on the node and 13.6–14.7 s on the mount, and closing its
+  handle on the output file then took 10.1–10.4 s and 20.2–23.1 s, with no
+  reads or writes and at most one core busy: on NFS that close sends the
+  server the 12.3 GB of FASTA the workers had just written, and waits. On
+  the SSD it took no measurable time.
 - **Discontinuity contraction** still writes the edges it appends under the
   block's lock.

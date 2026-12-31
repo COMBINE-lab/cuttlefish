@@ -120,11 +120,12 @@
   and took 37.4–38.5 s, against 40.6–42.9 s. The path-info map now closes its
   1,024 coordinate buckets in parallel, where it finished them one after
   another and reopened each coordinate file to write its header, and on a
-  network filesystem it writes them back as it writes them too. On a loopback
-  NFS mount at 192 threads it took 13.0–13.2 s, against 37.4–38.4 s, and full
-  builds took 197.9–199.1 s, against 220.3–223.3 s. The tables, the edge
-  matrix and the file formats are unchanged. Full builds give the same
-  185,222,150 unitigs, and colored builds the same color sets. Details are in
+  network filesystem it writes them back as it writes them too. On NFS at 192
+  threads it took 18.7–19.2 s, against 38.6–43.7 s; on a loopback NFS mount
+  it took 13.0–13.2 s, against 37.4–38.4 s, and full builds 197.9–199.1 s,
+  against 220.3–223.3 s. The tables, the edge matrix and the file formats
+  are unchanged. Full builds give the same 185,222,150 unitigs, and colored
+  builds the same color sets. Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++

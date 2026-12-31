@@ -91,6 +91,41 @@
   file when file descriptors run short. Full builds give the same 185,222,150
   unitigs, and colored builds the same color sets. Details are in
   [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
+- Discontinuity contraction and expansion run their one-thread steps in
+  parallel ([#70](https://github.com/COMBINE-lab/cuttlefish/issues/70)).
+  Expansion reads each partition's row, diagonal and φ blocks in one pass of
+  1 MiB reads that every thread takes from, where one thread used to read the
+  φ block. At k > 31 it loads path-info files in parallel chunks and clears
+  its table by bumping a generation, as k ≤ 31 already did. Contraction keeps
+  its meta-vertices where its workers made them and writes them on a thread
+  of its own while the next partition contracts, flushes a column's blocks in
+  parallel, and empties only the table slots it used. On the 15 Gbp
+  pangenome at k = 63, on a shared 4-socket host at 64 threads, contraction
+  took 8.7–8.9 s, against 22.7–26.8 s, and expansion 13.5–14.3 s, against
+  48.1–50.6 s, so builds reached the end of expansion in 66.4–66.7 s,
+  against 113.9–120.3 s. On an idle 128-core node at 192 threads they took
+  6.8–7.3 s and 8.8–9.1 s, against 14.2–14.3 s and 37.5–37.8 s, with the work
+  directory on local NVMe, and 15.0–17.3 s and 62.3–79.6 s, against
+  33.0–36.1 s and 96.7–106.9 s, on NFS. A new log line sums the expansion
+  edge pass's reads, appends and path-record writes over its threads.
+  Expansion also keeps each partition's path-info file open until the
+  partition loads it, where it opened the file for each of about 53,000
+  appends, if the descriptor limit leaves room. On NFS at 192 threads that
+  took expansion from 53.2–56.9 s to 30.0–34.2 s; on local storage it took
+  as long, or at 192 threads on the shared host 0.8–3.6 s less. On a network
+  filesystem it also starts writing its path records back to the server as
+  it writes them, so the closes after its last partition send only the last
+  1.2–1.4 GB: on NFS at 192 threads they took 1.2–2.6 s, against 5.1–5.6 s,
+  and the path-info map after them read about 2 GB less back from the server
+  and took 37.4–38.5 s, against 40.6–42.9 s. The path-info map now closes its
+  1,024 coordinate buckets in parallel, where it finished them one after
+  another and reopened each coordinate file to write its header, and on a
+  network filesystem it writes them back as it writes them too. On a loopback
+  NFS mount at 192 threads it took 13.0–13.2 s, against 37.4–38.4 s, and full
+  builds took 197.9–199.1 s, against 220.3–223.3 s. The tables, the edge
+  matrix and the file formats are unchanged. Full builds give the same
+  185,222,150 unitigs, and colored builds the same color sets. Details are in
+  [docs/engineering/performance-record.md](docs/engineering/performance-record.md).
 - A long maximal unitig no longer stops the build. The records that order a
   maximal unitig's local unitigs gave each one's position 16 bits, as the C++
   `weight_t` does, so a unitig of more than 65,536 local unitigs failed the

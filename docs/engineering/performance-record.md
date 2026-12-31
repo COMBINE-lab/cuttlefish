@@ -4002,3 +4002,494 @@ distinct color sets.
   the section above, are one candidate.
 - **The file count.** Eight; sixteen did no better on the SSD. On NFS the
   queue still filled at eight, and more files were not measured there.
+
+## Discontinuity contraction and expansion, in parallel
+
+After local contraction, the discontinuity graph is contracted one partition
+at a time, from the last partition to the first, and then expanded from the
+first to the last. On issue #70's input at k = 63, the two phases took about
+22 s and 46 s at 64 threads on the shared 192-thread host, and slightly
+longer at 192 threads. Most of that time went to steps that ran on one
+thread.
+
+### Where the time went
+
+A develop build with timers around each step of each partition, on the
+issue's input (k = 63, stopped once expansion completed), on the shared
+192-thread host (four Xeon Platinum 8160), with the work directory on ext4 on
+an SSD. Times are summed over the 128 partitions; cores are the step's CPU
+time over its wall time.
+
+| Contraction step | 64 threads | 192 threads |
+| --- | ---: | ---: |
+| Flush the column's block buffers, on one thread | 1.09 s | 1.26 s |
+| Clear the whole 537 MB table | 1.59 s | 1.36 s |
+| Scan the column in parallel, compressing the diagonal beside it | 6.00 s, 40 cores | 6.27 s, 92 cores |
+| Concatenate the scan tasks' meta-vertices, on one thread | 3.36 s | 3.75 s |
+| Finish the diagonal, mostly growing that vector | 3.87 s | 4.85 s |
+| Sweep the whole table for unprocessed entries | 0.85 s | 0.98 s |
+| Write the meta-vertices, in parallel into one file per partition | 3.44 s | 3.52 s |
+
+| Expansion step | 64 threads | 192 threads |
+| --- | ---: | ---: |
+| Clear the whole 470 MB path-info table | 1.62 s | 1.91 s |
+| Read the partition's path-info file, on one thread | 6.45 s | 7.13 s |
+| Insert its records, in parallel | 4.77 s | 4.23 s |
+| Walk the compressed diagonal's chains, on one thread | 1.06 s | 1.30 s |
+| Read the row's blocks, about six reads at a time | 2.39 s | 2.77 s |
+| Process the row's edges, in parallel | 3.08 s | 3.21 s |
+| Read and process the original diagonal, in one chunk | 1.44 s | 1.83 s |
+| Read the φ block, on one thread | 17.80 s | 20.17 s |
+| Process the φ edges, in parallel | 3.69 s | 3.62 s |
+
+- At 64 threads, of the 20.8 s the timers cover in contraction, steps on
+  one thread took 9.4 s, and of expansion's 43.2 s, 23.3 s. The two
+  full-table clears took another 3.2 s, and the meta-vertex writes 3.4 s:
+  4.3 GB at 1.25 GB/s, about what buffered writes into one file reach.
+- The φ blocks hold 304.9 million edges in all, 22.6 GB at 74 bytes each,
+  and one thread read each from the page cache, at about 1.3 GB/s.
+- From 64 to 192 threads, the parallel steps took as long on 2.4–2.8 times
+  the CPU, and the steps on one thread took 10–25% longer. More threads
+  added CPU, not speed, and the serial steps set most of the time.
+- Interleaving all memory across the host's four NUMA nodes made every
+  phase 20–35% slower than the default placement.
+
+### What changed
+
+The partition order, the tables, the edge matrix and every file format are as
+before; the steps that ran on one thread now run on all of them, or beside
+the next partition.
+
+- **Expansion reads a partition's edges in one parallel pass.** The
+  partition's row blocks, its original diagonal block and its φ block are
+  cut into record-aligned reads of at most 1 MiB, sorted into file order, and
+  every thread takes reads and processes the edges it read. The three kinds
+  are independent once the partition's path-info is loaded and its
+  compressed diagonal walked: row edges infer the path-info of vertices in
+  later partitions and append it to their files, as before; diagonal and φ
+  edges only read the table. One thread used to read the φ block, the row
+  went in runs of up to 16 MiB, and the original diagonal in one chunk.
+- **Path-info files load in parallel chunks at k > 31,** as they already did
+  at k ≤ 31, rather than read whole by one thread.
+- **The expansion table clears by generation at k > 31,** as the k ≤ 31
+  table already did by epoch. Each slot's tag carries a 16-bit generation,
+  and a tag of an older generation reads as empty, so clearing bumps the
+  generation. Every 65,535 clears, the slots are rewritten.
+- **Contraction keeps its meta-vertices where the scan made them.** The scan
+  tasks' vectors are kept as segments, in the order the dense path ids
+  follow, rather than concatenated and grown on one thread.
+- **A writer thread writes each partition's meta-vertex file** while the
+  next partition contracts, through a 1 MiB buffer, with the path ids as
+  before. Up to two partitions can wait for it; contraction joins it before
+  it returns, and reports its error if it fails.
+- **A column's block buffers flush in parallel** before its scan.
+- **The contraction table empties only the slots a partition filled.** Each
+  claim of an empty slot is recorded; the finishing step reads exactly those
+  slots, in parallel, and empties them as it goes. That replaces both a sweep
+  of the whole table and a clear of all of it for every partition.
+
+The phase logs name the new steps:
+
+```text
+cuttlefish: blocked contraction detail: setup 0.325s, partition contraction 8.101s, reinsertion 0.206s, meta write 0.653s (writer thread busy 6.897s), block flush 0.013s
+cuttlefish: blocked expansion phases: path-info load 5.153s, compressed diagonal 1.201s, row, diagonal and phi edges 6.932s
+cuttlefish: blocked expansion edge I/O, summed over workers: block reads 78.714s, path-info appends 15.810s (open 1.166s, write 14.352s, close 0.292s; 53151 appends, 6211.6 MB), path records 31.745s
+```
+
+"meta write" is the time contraction waited for the writer, and "table
+clear" is gone from the "fused contraction phases" line. The third line is
+described below, under the edge pass's I/O.
+
+### Measurements
+
+On the shared 192-thread host, with the work directory on ext4 on an SSD,
+release builds of develop and the change ran three interleaved rounds at 64
+and at 192 threads, the order rotating by round, every run stopped once
+expansion completed. Before each run the host had a 1-minute load under 16,
+with other users at under 4 cores; during the runs, other users took 1.4–1.5
+cores on average and 2.7 at most. Phase CPU is the phase's wall time times
+the cores it kept busy.
+
+| Threads | Build | Contraction | Expansion | Contraction CPU | Expansion CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 64 | develop | 22.68–26.81 s | 48.08–50.56 s | 482–497 s | 692–727 s |
+| 64 | change | 8.65–8.94 s | 13.52–14.30 s | 310–317 s | 640–698 s |
+| 192 | develop | 23.69–24.19 s | 47.36–48.33 s | 1,149–1,177 s | 1,404–1,519 s |
+| 192 | change | 9.70–9.87 s | 15.72–16.23 s | 832–845 s | 1,671–1,725 s |
+
+- The change was faster in every round: by 13.7–18.2 s in contraction and
+  34.5–36.9 s in expansion at 64 threads, and by 13.9–14.3 s and 31.6–32.1 s
+  at 192. At 64 threads the two phases took 22.3–23.1 s together, against
+  70.8–77.4 s.
+- Contraction's column scan took 6.0–6.6 s of its time, as in develop. The
+  meta-vertex writer was busy for 5.7–6.4 s at 64 threads and 7.1–7.2 s at
+  192, beside the following partitions, and contraction waited 0.2–0.7 s
+  for it in all.
+- At 64 threads, expansion's path-info loads took 5.0–5.2 s, against
+  13.8–14.2 s, and its edges 6.6–7.3 s, against 32.3–34.3 s.
+- On this host the change's contraction took about 1 s longer at 192
+  threads than at 64, and its expansion about 2 s longer, while develop's
+  phases took as long at both: more threads added CPU, not speed.
+
+On the idle 128-core node (2 × Xeon 6710E, two NUMA nodes), the same two
+builds ran three interleaved rounds at 64 and at 192 threads with the work
+directory on the node's NVMe drive, and two rounds at 192 threads with it on
+the shared network filesystem over NFSv3, alternating which build went first.
+
+| Storage | Threads | Build | Contraction | Expansion | Contraction CPU | Expansion CPU |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| NVMe | 64 | develop | 9.58–11.14 s | 21.09–23.46 s | 255–308 s | 272–284 s |
+| NVMe | 64 | change | 5.12–5.28 s | 8.32–9.10 s | 229–242 s | 334–385 s |
+| NVMe | 192 | develop | 14.18–14.33 s | 37.48–37.80 s | 773–824 s | 1,369–1,427 s |
+| NVMe | 192 | change | 6.84–7.26 s | 8.80–9.14 s | 587–613 s | 736–760 s |
+| NFS | 192 | develop | 32.97–36.06 s | 96.71–106.95 s | 817–821 s | 1,399 s |
+| NFS | 192 | change | 14.95–17.28 s | 62.28–79.58 s | 631–643 s | 728–752 s |
+
+- On NVMe the change was faster in every round: by 4.3–5.9 s in contraction
+  and 12.8–14.4 s in expansion at 64 threads, and by 6.9–7.4 s and
+  28.4–28.8 s at 192. At 192 threads, which oversubscribe the 128 cores,
+  develop's contraction took 27–50% longer than at 64 and its expansion
+  60–79% longer; the change's expansion took as long as at 64 threads, and
+  its contraction 1.6–2.1 s longer.
+- On NFS the change was faster in both rounds: by 15.7 and 21.1 s in
+  contraction, and by 34.4 and 27.4 s in expansion. In contraction, develop
+  spent 12.1–13.3 s writing its meta-vertices, while the change's writer
+  was busy for 10.9–11.9 s beside the following partitions and contraction
+  waited 1.7–2.0 s for it. In expansion, the path-info loads took
+  10.8–12.0 s, against 26.2–28.6 s, and the edge pass 45.3–62.7 s, against
+  65.4–72.7 s for develop's row, diagonal and φ steps. That pass writes the
+  inferred path-info into later partitions' files and the path records into
+  theirs, all on the network filesystem, and the phase kept 9–12 cores busy.
+  The filesystem varied between runs: partitioning took 21.4–29.0 s, against
+  2.7–2.8 s on NVMe, and a 4.3 GB `dd` wrote at 684 MB/s.
+- Local contraction, which the change does not touch, took 31.3–34.7 s in
+  the change's runs at 192 threads on NVMe and 30.0–30.8 s in develop's,
+  for the same worker time; at 64 threads, and on the shared host, it took
+  as long in both.
+
+Full builds at 64 threads on the shared host gave the same graph as 3.1.0
+and develop, uncolored from the FASTA and colored from the input split into
+64 files: all 185,222,150 strand-normalized unitigs matched by `cuttlefish
+compare`, and, colored, develop's 34,512,347 distinct color sets. Every run
+on both hosts reported develop's 105,234,834 meta-vertices, 122,943,297
+reinserted edges and 334,784,448 path-info edge records, with none
+unresolved. Builds stopped after expansion reached its end in 66.4–66.7 s at
+64 threads on the shared host, against 113.9–120.3 s, and the uncolored full
+build took 83.7 s in all.
+
+### The edge pass's I/O
+
+Expansion's edge pass also logs, summed over its workers, the time spent
+reading blocks, appending inferred path-info to later partitions' files
+(opening, writing and closing each), and handing path records to their
+writers. Encoding meta-vertex records in parallel, which does not touch
+expansion, was tried against the change in interleaved rounds: three per
+host and thread count, two on the node's NVMe drive (see the meta-vertex
+writer, below). The edge passes of its runs:
+
+| Storage | Threads | Edge pass | Worker time | Block reads | Opens | Writes | Closes | Path records |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| SSD, shared host | 64 | 6.7–7.3 s | 426–469 s | 61–76 s | 1.0–1.1 s | 12.4–12.6 s | 0.3 s | 29.5–31.0 s |
+| SSD, shared host | 192 | 6.9–7.8 s | 1,321–1,503 s | 234–347 s | 2.0–2.8 s | 28.5–33.5 s | 0.6–0.7 s | 98–270 s |
+| NVMe, node | 192 | 4.5–4.7 s | 856–902 s | 251–278 s | 0.6–0.8 s | 6.0–6.6 s | 0.1 s | 41–57 s |
+| NFS, node | 192 | 41.4–48.1 s | 7,943–9,226 s | 100–126 s | 5,646–6,805 s | 13.5–18.7 s | 196–250 s | 102–234 s |
+
+Worker time is the pass's wall time times its threads.
+
+- Each build appended 6.2 GB of inferred path-info in about 53,150 appends.
+  In these builds, as in develop, every read of a row block that infers
+  path-info for a later partition opened that partition's file, appended to
+  it and closed it. Expansion now keeps the files open; see "Path-info files
+  kept open", below.
+- On NFS the opens took 71–74% of the pass's worker time, 106–128 ms each on
+  average, while writing the same 6.2 GB took 13.5–18.7 s. On local storage
+  the opens took about 1 s in all.
+
+### Memory
+
+The sampler takes the build's peak resident memory from the kernel when the
+process ends, and its resident memory every 0.5 s. The highest sample in each
+phase, over both builds of those rounds:
+
+| Host | Threads | Peak | Partitioning | Local contraction | Discontinuity contraction | Expansion |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared host, SSD | 64 | 28.4–29.3 GiB | 4.9 GiB | 28.2–29.2 GiB | 2.8–3.3 GiB | 3.4 GiB |
+| Shared host, SSD | 192 | 45.7–46.4 GiB | 7.1 GiB | 45.6–46.1 GiB | 3.0–3.1 GiB | 4.0 GiB |
+| Node, NVMe | 192 | 50.3–51.8 GiB | 9.3 GiB | 50.2–51.6 GiB | 6.2–6.8 GiB | 6.1–6.3 GiB |
+| Node, NFS | 192 | 49.3–49.9 GiB | 9.3 GiB | 49.1–49.9 GiB | 4.9–5.0 GiB | 6.1–6.2 GiB |
+
+Local contraction sets the build's peak. Expansion's figure includes its
+470 MB path-info table. Full builds of the change at 64 threads on the
+shared host peaked at 29.0–29.1 GiB uncolored and 40.9–41.9 GiB colored,
+both in local contraction.
+
+### Path-info files kept open
+
+Expansion now opens each partition's path-info file once, when the phase
+starts, and keeps it open until the partition loads it. An append reserves
+its range by adding to the file's atomic end and writes there, as the edge
+matrix's containers do, and the partition loads through the same handle, up
+to that end, without opening the file again or asking for its length. The
+loaded file is then closed on a thread of its own, since on NFS a close
+waits until the file's writes reach the server. If fewer descriptors are free
+than the 128 files, the path-record writers and a margin of 64, each append
+opens its file as before. The log says which:
+
+```text
+cuttlefish: expansion keeps its 128 path-info file(s) open, opened in 0.010s
+cuttlefish: expansion closed its 128 path-info file(s) on background threads, 0.001s summed; waited 0.001s after the last partition
+```
+
+or "descriptor budget leaves … free, short of the … needed to keep
+expansion's 128 path-info file(s) open; each append opens its file".
+
+Builds with the files opened per append, as before, and kept open ran
+interleaved rounds, every run stopped once expansion completed: three rounds
+each at 64 and 192 threads on the shared host's SSD, the order rotating by
+round, and on the node, at 192 threads, two rounds on NVMe and three on NFS,
+alternating which build went first. The appends' time is summed over the
+edge pass's workers.
+
+| Storage | Threads | Files | Expansion | Path-info load | Edge pass | Appends |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| SSD, shared host | 64 | opened per append | 13.86–15.14 s | 4.97–5.30 s | 7.01–7.73 s | 13.5–14.6 s |
+| SSD, shared host | 64 | kept open | 13.66–15.14 s | 5.06–5.75 s | 6.78–7.71 s | 12.1–13.0 s |
+| SSD, shared host | 192 | opened per append | 15.58–16.05 s | 6.00–6.33 s | 7.21–7.64 s | 26.8–33.0 s |
+| SSD, shared host | 192 | kept open | 11.95–14.91 s | 4.41–5.91 s | 5.57–6.96 s | 25.0–29.1 s |
+| NVMe, node | 192 | opened per append | 9.17–9.47 s | 2.88–3.01 s | 4.57–4.82 s | 7.1 s |
+| NVMe, node | 192 | kept open | 9.09–9.28 s | 2.80–3.02 s | 4.57–4.65 s | 6.4–7.3 s |
+| NFS, node | 192 | opened per append | 53.23–56.91 s | 9.88–10.59 s | 36.51–39.77 s | 5,179–5,750 s |
+| NFS, node | 192 | kept open | 30.02–34.21 s | 7.60–7.97 s | 14.38–18.46 s | 31–53 s |
+
+- **NFS.** Expansion was 22.5–23.2 s faster in every round, and its edge
+  pass took 14.4–18.5 s, against 36.5–39.8 s. The appends took 31–53 s of
+  worker time, all of it writing, against 5,179–5,750 s, of which opening
+  files took 4,988–5,551 s. The path-info loads spent 2.5–2.8 s per worker
+  reading, against 4.5–5.2 s, now that they read through the handle the
+  appends wrote with rather than a new open. Opening the 128 files at the
+  start took 0.05–1.2 s. Closing them took 7.0–7.1 s on their own threads,
+  and expansion waited 0.01–0.04 s for the last of them.
+- **With the opens gone, the NFS pass waits on reads.** Its block reads took
+  715–820 s of worker time, against 107–112 s, and handing path records to
+  their writers 316–381 s, against 105–181 s: the same bytes, in less than
+  half the time.
+- **Local storage.** At 64 threads on the shared host, and at 192 on the
+  node's NVMe, expansion took as long as before: the difference was −0.5,
+  −0.2 and +0.9 s in the three rounds on the shared host, and under 0.2 s on
+  NVMe. At 192 threads on the shared host it was faster in every round, by
+  0.8–3.6 s, in both the path-info loads and the edge pass, though the opens
+  had taken only 2.1–2.3 s of worker time there; what else changed is not
+  measured.
+- **Memory.** Each round's peak moved by −0.5 to +0.6 GiB between the two
+  builds, and local contraction still set it.
+- **Graph.** Full builds at 64 threads on the shared host gave the same
+  graph as 3.1.0 and develop: all 185,222,150 strand-normalized unitigs
+  matched, uncolored and colored, and the colored build had develop's
+  34,512,347 distinct color sets. Every timed run reported the same
+  334,784,448 path-info edge records, with none unresolved. Under CI's
+  descriptor limits on Linux, a hard limit of 256 left 223 descriptors free,
+  one short of the 224 needed, so each append opened its file, and a hard
+  limit of 384 kept the files open; both built the expected graph.
+
+### Path records written back while expanding
+
+Expansion's edges go to path-record writers, one file per local-unitig
+bucket: 952 files at 192 threads on the node, 512 at 64 threads on the
+shared host. A writer holds a 1 MiB buffer of records, and records wait in
+small per-worker buffers before that, so on the 15 Gbp pangenome at k = 63,
+4.1–4.4 GB of the 5.4 GB of path records reached the files during the edge
+passes, a buffer at a time, and the rest after the last partition. On NFS,
+closing a file sends the server what the file still holds in dirty pages,
+and waits for it. The kernel writes dirty pages back by itself only once
+they are 30 s old or past `vm.dirty_background_ratio` of memory, about
+100 GB on the node. So the closes after the last partition sent most of the
+5.4 GB at once, over the mount's single NFSv3 connection, on which a 4.3 GB
+`dd` ran at 0.66–0.73 GB/s.
+
+On a network filesystem under Linux, a thread now asks the kernel to start
+writing each 1 MiB buffer back as its writer flushes it (`sync_file_range`
+with `SYNC_FILE_RANGE_WRITE`), so the transfer runs during the edge passes.
+It keeps at most 32 MiB in flight, waiting for the oldest range before it
+starts another, since the pass's reads share the connection. It stops before
+the writers close their files, which then send only what came last.
+`CF3_RS_EARLY_WRITEBACK=on` or `off` overrides the choice. The log, whose
+second line is printed either way:
+
+```text
+cuttlefish: expansion starts writing its path records back as it writes them, at most 32 MiB in flight: the work directory is on a network filesystem (nfs)
+cuttlefish: expansion wrote out and closed its 952 path-record file(s) in 1.236s
+cuttlefish: path-record writeback started for 3946 range(s), 4137.7 MB, while expanding; waited 1.228s to keep within the window; 0 range(s), 0.0 MB, left to the closes; 0 call(s) refused
+```
+
+One build ran with the writeback off and on, in three interleaved rounds on
+the node at 192 threads with the work directory on NFS, alternating which
+went first. Each run stopped once the path-info map, the phase after
+expansion, completed.
+
+| Writeback | Expansion | Closing path-record files | Path-info load | Edge pass | Path-info map |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| off | 26.53–30.64 s | 5.07–5.59 s | 7.51–7.60 s | 11.01–16.04 s | 40.62–42.92 s |
+| on | 23.00–34.13 s | 1.24–2.61 s | 8.07–11.19 s | 11.05–19.76 s | 37.44–38.53 s |
+
+- **The closes after the last partition** took 2.7–4.4 s less in every
+  round. The thread had started 3,946–3,951 ranges, 4.1 GB, with none left,
+  and waited 1.2–3.2 s in all on ranges in flight. What remained for the
+  closes was the 1.2–1.4 GB still in the workers' buffers and the writers'
+  partial ones, written and sent at the end.
+- **The path-info map** took 2.1–5.5 s less in every round. It read 7.4–7.9
+  GB from the server, against 9.6–10.0 GB: the client kept more of the path
+  records in its cache when they went out a buffer at a time than when the
+  closes sent them in one burst. Why is not measured.
+- **The path-info loads** took 0.6–3.6 s longer in every round, reading
+  partitions' path-info files over the connection the writeback shares.
+- **Expansion** as a whole moved by −3.5, +6.1 and −6.2 s in the three
+  rounds, while its edge pass ranged from 11.0 to 19.8 s between runs.
+  Expansion and the map together took 9.0 and 8.2 s less in two rounds, and
+  2.0 s more in the round whose edge pass was slowest.
+- **Local storage.** Without the override, the writeback runs only on a
+  network filesystem. Forced on at 64 threads on the shared host's SSD, it
+  started 4,160–4,171 ranges, 4.4 GB, and the writers then closed their
+  files in 0.15–0.17 s; timings with it on and off were not compared there.
+- **Memory.** Local contraction, which ends before expansion starts the
+  writeback, still set every run's peak, at 49.6–49.8 GiB; within a round,
+  the run with the writeback on peaked 0.07–0.24 GiB higher in that phase.
+- **Graph.** Full builds with the writeback forced on, at 64 threads on the
+  shared host, gave the same graph as 3.1.0: all 185,222,150
+  strand-normalized unitigs matched, uncolored and colored, and the colored
+  build had develop's 34,512,347 distinct color sets. Under CI's descriptor
+  limits on Linux, every case built the expected graph with the writeback
+  forced on and with it off.
+
+### Coordinate buckets closed in parallel and written back early
+
+The path-info map, the phase after expansion, writes each maximal unitig's
+coordinates and labels into 1,024 buckets, each with a file for the
+coordinates, one for the labels and, in colored builds, one for the colors:
+10.0–10.1 GB in an uncolored build of the 15 Gbp pangenome at k = 63. It then
+finished the buckets one after another. Each closed its files, which on NFS
+waits for a file's dirty pages to reach the server, then reopened its
+coordinate file to write two counts into the header, and closed it again. On
+the node at 192 threads, with the work directory on NFS, the map read and
+wrote for its first 13–15 s, then spent 20–27 s doing neither.
+
+The map now finishes its buckets on its mapping threads, which take them in
+turn, and writes the header's counts through the coordinate file's open
+handle, so each file closes once. A stream opened again after an eviction
+seeks to its end rather than appending, since the header is written in
+place and Linux ignores the offset of a write to a file opened for
+appending.
+
+On a network filesystem under Linux, the early writeback that expansion's
+path records use also covers the buckets. After each batch it takes, a
+writer hands each of its files' newly written stretch, once it reaches
+1 MiB, to the writeback thread, which keeps at most 32 MiB in flight and
+stops before the writers close their files. It runs only when every writer
+stays open, as the map's plan arranges. `CF3_RS_EARLY_WRITEBACK` now
+overrides the choice for both, and `CF3_RS_MCOORD_WRITEBACK=on` or `off` for
+the buckets alone, ahead of it. The log, whose second line is printed either
+way:
+
+```text
+cuttlefish: path-info map starts writing its coordinate buckets back as it writes them, at most 32 MiB in flight: the work directory is on a network filesystem (nfs)
+cuttlefish: path-info map wrote out and closed its 1024 coordinate bucket(s) on 192 thread(s) in 9.201s
+cuttlefish: coordinate-bucket writeback started for 1438 range(s), 1634.9 MB, while mapping; waited 1.426s to keep within the window; 6687 range(s), 7581.0 MB, left to the closes; 0 call(s) refused
+```
+
+or, if some writers cannot stay open, "path-info map leaves its coordinate
+buckets to their closes: only … of their … writers can stay open".
+
+The node's NFS was not available for these runs, so they used an NFS mount
+on the shared host itself. The kernel's NFS server exported a folder on one
+of the host's SSDs, ext4, with `sync`, and the host mounted it over the
+loopback interface with the node's mount options: NFSv3 over one TCP
+connection, 1 MiB reads and writes, `hard`. Three builds ran as full builds
+in two interleaved rounds at 192 threads, with the work directory on the
+mount and the order reversed in the second round: the build before this
+change, this change with the buckets' writeback turned off
+(`CF3_RS_MCOORD_WRITEBACK=off`), and this change as it is. The input stayed
+on the host's SSD, read into the page cache first. Before each run the host
+had a 1-minute load under 16, with other users under 4 cores; during the
+runs other users took 3.3–3.4 cores on average.
+
+| Buckets | Map | Closing the buckets | Full build |
+| --- | ---: | ---: | ---: |
+| finished one after another | 37.36–38.41 s | — | 220.34–223.28 s |
+| closed in parallel, writeback off | 14.16–14.70 s | 10.93–11.34 s | 199.97–200.72 s |
+| closed in parallel, writeback on | 13.00–13.25 s | 9.04–9.20 s | 197.94–199.07 s |
+
+- **The mount reproduces the node's slow map.** Before this change, the map
+  wrote its 10.0 GB into the page cache in 3.5–3.7 s, then finished the
+  buckets one after another for 34.0–34.8 s, at 0.3 cores. Its 37.4–38.4 s
+  match the 37.4–38.5 s it took on the node's NFS, against 3.6–3.8 s on the
+  shared host's SSD at 64 threads.
+- **Closed in parallel,** the 1,024 buckets took 10.9–11.3 s on 192 threads,
+  sending about 10 GB at about 0.9 GB/s, twice what one stream reached: a
+  4 GiB `dd` into the mount, then `sync`, ran at 420 MB/s. The map took 23.2
+  and 23.7 s less in the two rounds, and full builds 23.3 and 19.6 s less.
+- **The writeback** started 1.6–1.7 GB of ranges while the map wrote, and
+  left 7.5–7.6 GB to the closes, which then took 9.0–9.2 s. It waited
+  1.4–1.5 s to keep within its window, which stretched the map's writing from
+  3.3–3.7 s to 4.1–4.5 s. The map took 0.9 and 1.7 s less than with the
+  writeback off, and full builds 0.9 and 2.8 s less. No call was refused.
+- **The mount differs from the node's NFS on the server's side.** The client
+  side is the same: the mount options above, and background writeback
+  thresholds far above the map's 10 GB, so dirty pages wait for a close or
+  the 30 s expiry. The server ran on the host, writing to one SSD and
+  sharing the build's cores and memory, and took 2.5–2.7 cores on average.
+  One stream reached 420 MB/s, against 0.66–0.73 GB/s on the node's NFS. The
+  client kept what it had written in its cache and read only 0.9–1.4 GB back
+  from the server in a whole build, where the map alone read 7.4–10.0 GB
+  back from the node's. So the map wrote for 3.3–4.5 s here, against 13–15 s
+  on the node, and the writeback had less to overlap with. Its effect on the
+  node's NFS is not measured.
+- **Elsewhere the builds took as long.** The reduce, the phase after the
+  map, took 34.9–36.8 s in all three, and local contraction set every run's
+  peak memory, at 45.2–46.1 GiB.
+- **Local storage.** On the shared host's SSD at 64 threads, the map took
+  3.6–3.7 s, as before, and its buckets closed in 0.06–0.07 s, with the
+  writeback forced on and by default.
+- **Graph.** Every build on the mount wrote 185,222,150 unitigs, and the
+  first with the writeback on matched 3.1.0's graph: all 185,222,150
+  strand-normalized unitigs. Full builds with the writeback forced on, at 64
+  threads on the shared host's SSD, gave the same graph as 3.1.0, uncolored
+  and colored, and the colored build had develop's 34,512,347 distinct color
+  sets. Under CI's descriptor limits on Linux, builds by default and with
+  either writeback forced on gave the expected graph, though their small
+  input writes no coordinate bucket.
+
+### Left as it was
+
+- **The compressed diagonal's walk** stays on one thread, since each chain
+  resolves from its end. It took 1.2–1.6 s on the shared host and 1.1–1.3 s
+  on the node, a little longer than develop's 1.1–1.2 s and 0.9–1.2 s; why
+  is not measured.
+- **The meta-vertex writer** still encodes each record as it writes it.
+  Encoding a partition's records in parallel first, so that the writer only
+  wrote, was tried against this change in interleaved rounds on both hosts.
+  The writer's busy time fell by 0.4–1.2 s, but contraction spent 0.4–0.5 s
+  encoding, and on local storage it took 0.02–0.54 s longer in every round.
+  On NFS it waited 1.3–2.5 s for the writer, against 3.0–5.0 s, but took 4.1
+  and 4.8 s less in two rounds and 3.4 s more in the third, while its column
+  scan varied by 7.5 s between runs. The writer's time is its writes: 4.3 GB
+  into one file per partition, at 0.6–0.75 GB/s on the shared host's SSD.
+- **Partitions are still expanded one after another.** A partition's
+  path-info load and its compressed diagonal's walk finish before its edges
+  start, and took 6.2–6.4 s of expansion's 13.5–14.3 s at 64 threads on the
+  shared host. Loading the next partition beside the current one's edges
+  would need a second table, of 470 MB at k = 63.
+- **The path records still buffered after the last partition**, 1.2–1.4 GB
+  at 192 threads, are written and their files closed then, which took
+  1.2–2.6 s on NFS with the writeback and under 0.2 s on local storage.
+- **The path-info map** of an uncolored build took 13.0–13.2 s on the NFS
+  mount at 192 threads, 9.0–9.2 s of it closing its buckets, whose closes
+  sent the 7.5–7.6 GB the writeback had not started. On the shared host's
+  SSD at 64 threads it took 3.6–3.7 s.
+- **The path-info reduce**, the phase after the map, took 34.9–36.8 s on the
+  NFS mount at 192 threads, against 13.9–15.0 s on the shared host's SSD at
+  64 threads. On the mount its workers finished in 13.6–14.7 s, and closing
+  its handle on the output file then took 20.2–23.1 s, with no reads or
+  writes and at most one core busy: on NFS that close sends the server the
+  12.3 GB of FASTA the workers had just written, and waits. On the SSD it
+  took no measurable time.
+- **Discontinuity contraction** still writes the edges it appends under the
+  block's lock.

@@ -19,9 +19,11 @@
 //! this implementation safely over time.
 
 mod resource;
+mod writeback;
 
 pub(crate) use resource::{current_open_file_count, open_file_limit};
 pub use resource::{raise_open_file_limit, report_process_memory, trim_process_allocations};
+use writeback::{Writeback, WritebackStats, WrittenRange};
 
 use crate::DEFAULT_VERTEX_PARTITIONS;
 use crate::Side;
@@ -48,6 +50,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -888,9 +891,11 @@ struct BlockedEdgeBlock {
 /// Which axis of the matrix shares a physical file.
 ///
 /// Contraction reads a column and expansion reads a row, so no single choice
-/// makes both sequential. The favoured phase wants every block in the container
-/// it reads and can stream it front to back; the other pays one `pread` per
-/// block. Expansion is the heavier phase, so rows are the default.
+/// makes both sequential. Both read their blocks as record-aligned pieces of
+/// at most `BLOCK_READ_TASK_BYTES`, sorted by where the pieces lie. Under the
+/// favoured axis they all lie in one file, so each worker's share is a
+/// sequential sweep; the other axis reads one block from each of many files.
+/// Expansion is the heavier phase, so rows are the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EdgeContainerAxis {
     Row,
@@ -1142,46 +1147,14 @@ impl EdgeContainers {
         Ok(bytes)
     }
 
-    /// Reads every block in `blocks` and returns the bytes as run buffers plus
-    /// the extent slices that index them.
+    /// Reads every extent of a block on the calling thread, reassembled in
+    /// write order.
     ///
-    /// Blocks sharing a container are swept front to back in one linear pass;
-    /// blocks in separate containers plan independently. So the favoured axis
-    /// streams and the other keeps its scattered reads, with no branch at the
-    /// call site.
-    ///
-    /// Nothing is reassembled per block. Callers that only need each block's
-    /// records — not their contiguity — take the slices directly, which is what
-    /// makes streaming free rather than a memcpy of the whole row.
-    fn read_pass(
-        &self,
-        blocks: &[(usize, &[BlockExtent])],
-    ) -> Result<ContainerPass, SerialCollationError> {
-        let mut by_container: FastHashMap<usize, Vec<(usize, &[BlockExtent])>> =
-            FastHashMap::with_hasher(FastBuildHasher::default());
-        for (slot, (block_index, extents)) in blocks.iter().enumerate() {
-            by_container
-                .entry(self.container_index(*block_index))
-                .or_default()
-                .push((slot, extents));
-        }
-        let mut runs = Vec::new();
-        for (container, group) in by_container {
-            runs.extend(plan_container_runs(container, &group));
-        }
-        let buffers = runs
-            .par_iter()
-            .map(|run| self.read_run(run))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ContainerPass { runs, buffers })
-    }
-
-    /// Reads every extent of a block, reassembled in write order.
-    ///
-    /// This is the scattered path, for the axis that does *not* stream: it
-    /// touches one block in each of ~129 containers. Runs still apply, because
-    /// a block's own extents coalesce whenever it flushed twice with no
-    /// interleaving writer between.
+    /// Only for small blocks: contraction reads each column's diagonal block
+    /// this way. The other blocks are read in parallel tasks; see
+    /// `BlockedEdgeMatrix::push_block_read_tasks`. Extents close together
+    /// still share a read, and a block's own extents coalesce whenever it
+    /// flushed twice with no interleaving writer between.
     fn read_block(
         &self,
         block_index: usize,
@@ -1190,7 +1163,7 @@ impl EdgeContainers {
         let container = self.container_for(block_index);
         let total: usize = extents.iter().map(|extent| extent.len as usize).sum();
         let mut bytes = vec![0u8; total];
-        for run in plan_container_runs(self.container_index(block_index), &[(0, extents)]) {
+        for run in plan_container_runs(self.container_index(block_index), extents) {
             // A run holding one whole extent reads straight into place; only a
             // run that merged several needs the intermediate buffer.
             if let [only] = run.extents.as_slice()
@@ -1232,27 +1205,96 @@ type ExpandedPartition<const K: usize> = (
     u64,
 );
 
-/// Runs merge across gaps below this. Reading a short gap costs less than a
-/// second syscall and a second seek.
+/// Which part of row `partition` an expansion read task holds, and so how
+/// its edges expand.
+#[derive(Debug, Clone, Copy)]
+enum ExpansionBlock {
+    /// Block `(partition, col)` with `col > partition`: each edge's far
+    /// vertex is inferred into `col`'s path-info bucket, and weight-1 edges
+    /// emit.
+    Row(usize),
+    /// Block `(partition, partition)`, the original diagonal edges: weight-1
+    /// edges emit.
+    Diagonal,
+    /// Block `(0, partition)`, the φ edges: weight-1 edges emit.
+    Phi,
+}
+
+/// What every expansion read task of a partition shares.
+struct ExpansionEmitContext<'a, 'w, const K: usize> {
+    map: &'a ExpansionPathInfoTable<K>,
+    path_info_files: &'a VertexPathInfoFiles,
+    edge_writers: &'a ConcurrentStitchedCoordWriters<'w>,
+    ranges: &'a [ExternalLocalUnitigRange],
+    range_index: &'a ExternalRangeIndex,
+    ranges_per_bucket: usize,
+    error_path: &'a Path,
+    io: &'a ExpansionIoTimes,
+}
+
+/// Worker time the expansion edge pass spends in I/O, summed over its
+/// workers, in nanoseconds, for the phase log.
+#[derive(Default)]
+struct ExpansionIoTimes {
+    /// Reading the tasks' bytes from the edge matrix's files.
+    block_reads: AtomicU64,
+    /// Opening, writing and closing later partitions' path-info files, to
+    /// append the path-info a row task inferred. A file kept open is only
+    /// written.
+    append_opens: AtomicU64,
+    append_writes: AtomicU64,
+    append_closes: AtomicU64,
+    appends: AtomicU64,
+    appended_bytes: AtomicU64,
+    /// Handing the emitted path records to their buckets' writers, waits
+    /// for a bucket's lock and its writes included.
+    path_record_writes: AtomicU64,
+}
+
+impl ExpansionIoTimes {
+    fn add(counter: &AtomicU64, elapsed: Duration) {
+        counter.fetch_add(
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn seconds(counter: &AtomicU64) -> f64 {
+        counter.load(Ordering::Relaxed) as f64 / 1e9
+    }
+}
+
+/// One expansion worker's reusable buffers.
+struct ExpansionScratch {
+    /// A file task's bytes.
+    read: Vec<u8>,
+    /// Path-info records of the vertices a row task inferred, all for its
+    /// block's column.
+    vertex_records: Vec<u8>,
+    /// Emitted path records, staged per bucket.
+    path_records: Vec<Vec<StitchedCoordRecord>>,
+    /// The buckets `path_records` holds records for.
+    used_path_buckets: Vec<usize>,
+}
+
 /// Descriptors left for everything the edge matrix shares the build with:
 /// the bucket containers still open for reading, local-unitig buckets, stitch
 /// writers and the coordinate-bucket fanout.
 const RESERVED_NON_MATRIX_DESCRIPTORS: usize = 192;
 
+/// Runs merge across gaps below this. Reading a short gap costs less than a
+/// second syscall and a second seek.
 const CONTAINER_READ_GAP_BYTES: u64 = 1024 * 1024;
 
-/// Runs are capped here so a container pass stays parallelisable and its
-/// transient buffers stay bounded.
+/// Runs are capped here so a merged run's transient buffer stays bounded.
 const CONTAINER_RUN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Where one extent's bytes sit inside a planned run.
 #[derive(Debug, Clone, Copy)]
 struct RunExtent {
-    /// Index into the block list the run was planned from.
-    slot: usize,
     /// Offset of these bytes within the run's buffer.
     run_offset: usize,
-    /// Offset of these bytes within the slot's own reassembled block.
+    /// Offset of these bytes within the block, reassembled in write order.
     dest_offset: usize,
     len: usize,
 }
@@ -1266,55 +1308,22 @@ struct ContainerRun {
     extents: Vec<RunExtent>,
 }
 
-/// The bytes one pass read, and the extent slices that index them.
-#[derive(Debug)]
-struct ContainerPass {
-    runs: Vec<ContainerRun>,
-    buffers: Vec<Vec<u8>>,
-}
-
-impl ContainerPass {
-    /// One slice per extent, tagged with the slot it belongs to.
-    ///
-    /// Each slice is a whole number of records, so callers may chunk them
-    /// freely without tracking record boundaries across them.
-    fn extents(&self) -> impl Iterator<Item = (usize, &[u8])> {
-        self.runs
-            .iter()
-            .zip(&self.buffers)
-            .flat_map(|(run, buffer)| {
-                run.extents.iter().map(move |extent| {
-                    (
-                        extent.slot,
-                        &buffer[extent.run_offset..extent.run_offset + extent.len],
-                    )
-                })
-            })
-    }
-}
-
-/// Plans a front-to-back pass over the extents of `blocks`, which must all
-/// share the container `container`.
-///
-/// The favoured axis wants every block in the container it reads, so one linear
-/// pass beats one `pread` per extent; extents interleaving by write order costs
-/// a streaming reader nothing, because it wants all of them anyway. The other
-/// axis passes a single block and still benefits from the coalescing.
-fn plan_container_runs(container: usize, blocks: &[(usize, &[BlockExtent])]) -> Vec<ContainerRun> {
+/// Plans the reads of one block's `extents`, which lie in the container
+/// `container`: extents close together merge into one run, read in a single
+/// call.
+fn plan_container_runs(container: usize, extents: &[BlockExtent]) -> Vec<ContainerRun> {
     let mut placed = Vec::new();
-    for (slot, extents) in blocks {
-        let mut dest_offset = 0usize;
-        for extent in *extents {
-            if extent.len != 0 {
-                placed.push((extent.offset, extent.len, *slot, dest_offset));
-            }
-            dest_offset += extent.len as usize;
+    let mut dest_offset = 0usize;
+    for extent in extents {
+        if extent.len != 0 {
+            placed.push((extent.offset, extent.len, dest_offset));
         }
+        dest_offset += extent.len as usize;
     }
     placed.sort_unstable_by_key(|(offset, ..)| *offset);
 
     let mut runs: Vec<ContainerRun> = Vec::new();
-    for (offset, len, slot, dest_offset) in placed {
+    for (offset, len, dest_offset) in placed {
         let end = offset + len;
         // Reservations within a container are disjoint, so the sorted extents
         // never overlap and `offset >= run_end` always holds.
@@ -1328,7 +1337,6 @@ fn plan_container_runs(container: usize, blocks: &[(usize, &[BlockExtent])]) -> 
             let run_offset = (offset - run.offset) as usize;
             run.len = (end - run.offset) as usize;
             run.extents.push(RunExtent {
-                slot,
                 run_offset,
                 dest_offset,
                 len: len as usize,
@@ -1339,7 +1347,6 @@ fn plan_container_runs(container: usize, blocks: &[(usize, &[BlockExtent])]) -> 
                 offset,
                 len: len as usize,
                 extents: vec![RunExtent {
-                    slot,
                     run_offset: 0,
                     dest_offset,
                     len: len as usize,
@@ -1375,6 +1382,45 @@ enum BlockedReadTask<'a> {
         len: usize,
     },
     Memory(&'a [u8]),
+}
+
+/// The most bytes one block read task covers: a whole number of records, so
+/// a task's bytes never split one.
+const BLOCK_READ_TASK_BYTES: usize = 1024 * 1024;
+
+/// A [`BlockedReadTask`] with the block part it holds and where its bytes
+/// live.
+struct KeyedReadTask<'a, T> {
+    /// `(container, offset)` for a task in a file, and `(usize::MAX, 0)` for
+    /// one in a block's unflushed buffer, so sorting puts files first, each
+    /// front to back.
+    key: (usize, u64),
+    tag: T,
+    record_len: usize,
+    source: BlockedReadTask<'a>,
+}
+
+impl BlockedReadTask<'_> {
+    /// The task's bytes: read into `scratch` from its file, or its buffer
+    /// slice as it is.
+    fn bytes<'b>(&'b self, scratch: &'b mut [u8]) -> Result<&'b [u8], SerialCollationError> {
+        match *self {
+            Self::File {
+                file,
+                path,
+                offset,
+                len,
+            } => {
+                file.read_exact_at(&mut scratch[..len], offset)
+                    .map_err(|source| SerialCollationError::Io {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                Ok(&scratch[..len])
+            }
+            Self::Memory(bytes) => Ok(bytes),
+        }
+    }
 }
 
 struct ConcurrentBlockedAppend {
@@ -2127,6 +2173,9 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
         Ok(())
     }
 
+    /// Flushes one block's buffer. Contraction flushes a whole column at once
+    /// in `flush_blocked_column`, so only tests flush a single block.
+    #[cfg(test)]
     fn flush_block(&mut self, row: usize, col: usize) -> Result<(), SerialCollationError> {
         let idx = self.block_index(row, col);
         let containers = Arc::clone(&self.containers);
@@ -2194,6 +2243,78 @@ impl<const K: usize> BlockedEdgeMatrix<K> {
         }
         Ok(records)
     }
+
+    /// Appends tasks that together read every record of block `block_id`,
+    /// each tagged `tag`: record-aligned pieces of its extents of at most
+    /// `BLOCK_READ_TASK_BYTES`, then its unflushed buffer in pieces of the
+    /// same size.
+    ///
+    /// Extents already name an offset and length inside an open container,
+    /// so no file is opened and no size is stat'd. Sort the tasks by `key`
+    /// before running them: rayon splits a task vector into contiguous
+    /// ranges, so ordering by where the bytes live is what gives each worker
+    /// a sequential sweep.
+    fn push_block_read_tasks<'a, T: Copy>(
+        &'a self,
+        block_id: usize,
+        tag: T,
+        tasks: &mut Vec<KeyedReadTask<'a, T>>,
+    ) -> Result<(), SerialCollationError> {
+        let block = &self.blocks[block_id];
+        let record_len = block.record_len;
+        let malformed =
+            || SerialCollationError::MalformedCoordBucket(self.containers.path_for(block_id));
+        let flushed: usize = block.extents.iter().map(|e| e.len as usize).sum();
+        let expected = block
+            .edges
+            .checked_mul(record_len)
+            .and_then(|bytes| bytes.checked_sub(block.buffer.len()))
+            .ok_or_else(malformed)?;
+        // Every extent is a whole number of records, as is `bytes_per_task`,
+        // so sub-chunking keeps records aligned.
+        if flushed != expected
+            || block
+                .extents
+                .iter()
+                .any(|extent| !(extent.len as usize).is_multiple_of(record_len))
+        {
+            return Err(malformed());
+        }
+        let bytes_per_task = (BLOCK_READ_TASK_BYTES / record_len).max(1) * record_len;
+        let container_index = self.containers.container_index(block_id);
+        let container = self.containers.container_for(block_id);
+        for extent in &block.extents {
+            let mut done = 0usize;
+            while done < extent.len as usize {
+                let len = bytes_per_task.min(extent.len as usize - done);
+                let offset = extent.offset + done as u64;
+                tasks.push(KeyedReadTask {
+                    key: (container_index, offset),
+                    tag,
+                    record_len,
+                    source: BlockedReadTask::File {
+                        file: &container.file,
+                        path: &container.path,
+                        offset,
+                        len,
+                    },
+                });
+                done += len;
+            }
+        }
+        tasks.extend(
+            block
+                .buffer
+                .chunks(bytes_per_task)
+                .map(|chunk| KeyedReadTask {
+                    key: (usize::MAX, 0),
+                    tag,
+                    record_len,
+                    source: BlockedReadTask::Memory(chunk),
+                }),
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -2210,7 +2331,6 @@ struct ExternalBlockedContraction<const K: usize> {
 #[derive(Default)]
 struct BlockedContractTimings {
     flush: Duration,
-    clear: Duration,
     diagonal: Duration,
     read: Duration,
     scan: Duration,
@@ -2221,7 +2341,8 @@ struct BlockedContractTimings {
     /// Serial per-partition setup: stat'ing every column block and building the
     /// read-task list.
     tasks: Duration,
-    /// Serial concatenation of each scan task's meta-vertex output.
+    /// Collecting the scan tasks' outputs: their meta-vertex segments and
+    /// claimed slots are moved, not copied.
     gather: Duration,
     finish: Duration,
 }
@@ -2763,6 +2884,39 @@ struct PartitionColumnScanOutput<const K: usize> {
     edges: Vec<DiscontinuityEdge<K>>,
     meta_vertices: Vec<SerialMetaVertex<K>>,
     input_non_diagonal_edges: u64,
+}
+
+/// What one scan task of the blocked contraction collects while it absorbs
+/// edges into the partition table.
+struct PartitionAbsorbOutput<const K: usize> {
+    /// Edges joined at a vertex, ready for their blocks.
+    edges: Vec<PreparedBlockedEdge>,
+    meta_vertices: Vec<SerialMetaVertex<K>>,
+    /// The table slots this task claimed. The sweep reads exactly these and
+    /// empties them for the next column.
+    claimed: Vec<usize>,
+}
+
+/// The blocked contraction's column scan, gathered from its tasks.
+struct BlockedColumnScan<const K: usize> {
+    /// Each task's meta-vertices, in task order.
+    meta_segments: Vec<Vec<SerialMetaVertex<K>>>,
+    /// Each task's claimed table slots; disjoint, since a slot is claimed once
+    /// per column.
+    claimed_slots: Vec<Vec<usize>>,
+    input_non_diagonal_edges: u64,
+}
+
+/// One column of the blocked contraction, as `finish_atomic_partition`
+/// leaves it.
+struct BlockedPartitionContraction<const K: usize> {
+    edges: Vec<DiscontinuityEdge<K>>,
+    expansion_edges: Vec<DiscontinuityEdge<K>>,
+    compressed_diagonal_edges: Vec<DiscontinuityEdge<K>>,
+    /// The column's meta-vertices as segments, in the order their dense path
+    /// ids follow.
+    meta_segments: Vec<Vec<SerialMetaVertex<K>>>,
+    stats: PartitionContractionStats,
 }
 
 impl SerialDiscontinuityContractor {
@@ -3420,23 +3574,12 @@ impl SerialDiscontinuityContractor {
         diagonal_ends: &mut FastHashMap<Kmer<K>, DiagonalOtherEnd<K>>,
         pool: &ThreadPool,
         timings: &mut BlockedContractTimings,
-    ) -> Result<(PartitionContraction<K>, u64), SerialCollationError> {
+    ) -> Result<(BlockedPartitionContraction<K>, u64), SerialCollationError> {
         let phase = Instant::now();
-        // The matrix's own buffer flushes first so the merged extent list stays
-        // in write order.
-        for row in 0..=partition {
-            matrix.flush_block(row, partition)?;
-            let added = appenders.merge_block_into(matrix, row, partition)?;
-            if added != 0 {
-                matrix.stats.edges += added as u64;
-                matrix.stats.phi_edges += u64::from(row == 0) * added as u64;
-                matrix.stats.diagonal_edges += u64::from(row == partition) * added as u64;
-            }
-        }
+        Self::flush_blocked_column(matrix, appenders, partition, pool)?;
         timings.flush += phase.elapsed();
-        let phase = Instant::now();
-        table.clear(threads, pool);
-        timings.clear += phase.elapsed();
+        // The table needs no clearing: the previous column's sweep emptied
+        // every slot that column claimed.
 
         let diagonal_read_started = Instant::now();
         let diagonal_edges = matrix.read_flushed_block(partition, partition)?;
@@ -3445,78 +3588,24 @@ impl SerialDiscontinuityContractor {
 
         let setup_started = Instant::now();
         let record_len = discontinuity_edge_record_len::<K>();
-        let block_ids = (0..partition)
-            .filter_map(|row| {
-                let block_id = matrix.block_index(row, partition);
-                (matrix.blocks[block_id].edges != 0).then_some(block_id)
-            })
-            .collect::<Vec<_>>();
-        let records_per_task = (1024 * 1024 / record_len).max(1);
-        let bytes_per_task = records_per_task * record_len;
-        // Extents already name an offset and length inside an open container,
-        // so the read tasks are built from them directly: no file is opened and
-        // no size is stat'd per block.
-        //
-        // Unlike expansion this does not materialise the column first: tasks
-        // are read, decoded, contracted and emitted through reusable per-worker
-        // buffers, which is what took contraction from 13.76 s to 9.02 s at
-        // scale. So it stays task-based rather than using a container pass, and
-        // is instead *ordered* by where the bytes are, which is all a streaming
-        // read would have bought it.
+        let bytes_per_task = (BLOCK_READ_TASK_BYTES / record_len).max(1) * record_len;
+        // The column is never materialised: tasks are read, decoded,
+        // contracted and emitted through reusable per-worker buffers, which is
+        // what took contraction from 13.76 s to 9.02 s at scale.
         let mut ordered = Vec::new();
-        for &block_id in &block_ids {
-            let block = &matrix.blocks[block_id];
-            let flushed: usize = block.extents.iter().map(|e| e.len as usize).sum();
-            let expected = block
-                .edges
-                .checked_mul(record_len)
-                .and_then(|bytes| bytes.checked_sub(block.buffer.len()))
-                .ok_or_else(|| {
-                    SerialCollationError::MalformedCoordBucket(matrix.containers.path_for(block_id))
-                })?;
-            if flushed != expected || !flushed.is_multiple_of(record_len) {
-                return Err(SerialCollationError::MalformedCoordBucket(
-                    matrix.containers.path_for(block_id),
-                ));
+        for row in 0..partition {
+            let block_id = matrix.block_index(row, partition);
+            if matrix.blocks[block_id].edges != 0 {
+                matrix.push_block_read_tasks(block_id, (), &mut ordered)?;
             }
-            let container_index = matrix.containers.container_index(block_id);
-            let container = matrix.containers.container_for(block_id);
-            for extent in &block.extents {
-                // Every extent is a whole number of records, as is
-                // `bytes_per_task`, so sub-chunking keeps records aligned.
-                let mut done = 0usize;
-                while done < extent.len as usize {
-                    let len = bytes_per_task.min(extent.len as usize - done);
-                    let offset = extent.offset + done as u64;
-                    ordered.push((
-                        container_index,
-                        offset,
-                        BlockedReadTask::File {
-                            file: &container.file,
-                            path: &container.path,
-                            offset,
-                            len,
-                        },
-                    ));
-                    done += len;
-                }
-            }
-            ordered.extend(
-                block
-                    .buffer
-                    .chunks(bytes_per_task)
-                    .map(|chunk| (usize::MAX, 0, BlockedReadTask::Memory(chunk))),
-            );
         }
-        // Rayon splits a task vector into contiguous ranges, so ordering by
-        // where the bytes live is what gives each worker a sequential sweep.
         // A block's own extents are already offset-ordered -- the container
-        // cursor only grows -- so this matters when several blocks of the
+        // cursor only grows -- so the sort matters when several blocks of the
         // column share one file, which is exactly the column axis.
-        ordered.sort_unstable_by_key(|(container, offset, _)| (*container, *offset));
+        ordered.sort_unstable_by_key(|task| task.key);
         let tasks = ordered
             .into_iter()
-            .map(|(_, _, task)| task)
+            .map(|task| task.source)
             .collect::<Vec<_>>();
         timings.tasks += setup_started.elapsed();
         let join_started = Instant::now();
@@ -3529,25 +3618,12 @@ impl SerialDiscontinuityContractor {
                         .map_init(
                             || vec![0u8; bytes_per_task],
                             |scratch, task| {
-                                let bytes = match task {
-                                    BlockedReadTask::File {
-                                        file,
-                                        path,
-                                        offset,
-                                        len,
-                                    } => {
-                                        file.read_exact_at(&mut scratch[..len], offset).map_err(
-                                            |source| SerialCollationError::Io {
-                                                path: path.to_path_buf(),
-                                                source,
-                                            },
-                                        )?;
-                                        &scratch[..len]
-                                    }
-                                    BlockedReadTask::Memory(bytes) => bytes,
+                                let bytes = task.bytes(scratch)?;
+                                let mut absorbed = PartitionAbsorbOutput {
+                                    edges: Vec::with_capacity(bytes.len() / record_len / 2),
+                                    meta_vertices: Vec::new(),
+                                    claimed: Vec::new(),
                                 };
-                                let mut prepared = Vec::with_capacity(bytes.len() / record_len / 2);
-                                let mut meta_vertices = Vec::new();
                                 let mut input_edges = 0u64;
                                 for encoded in bytes.chunks_exact(record_len) {
                                     let Some((vertex, incoming)) =
@@ -3561,12 +3637,17 @@ impl SerialDiscontinuityContractor {
                                         incoming,
                                         partition,
                                         matrix.vertex_partitions,
-                                        &mut prepared,
-                                        &mut meta_vertices,
+                                        &mut absorbed,
                                     );
                                 }
-                                let emitted = emit_prepared_edge_batch(&mut prepared, appenders)?;
-                                Ok::<_, SerialCollationError>((meta_vertices, input_edges, emitted))
+                                let emitted =
+                                    emit_prepared_edge_batch(&mut absorbed.edges, appenders)?;
+                                Ok::<_, SerialCollationError>((
+                                    absorbed.meta_vertices,
+                                    absorbed.claimed,
+                                    input_edges,
+                                    emitted,
+                                ))
                             },
                         )
                         .collect::<Result<Vec<_>, SerialCollationError>>();
@@ -3590,30 +3671,74 @@ impl SerialDiscontinuityContractor {
         timings.scan += scan_elapsed;
         timings.diagonal += diagonal_read_elapsed + diagonal_elapsed;
         let gather_started = Instant::now();
-        // A partition contributes on the order of a million meta-vertices, so
-        // growing the joined vector by doubling copies gigabytes over the run.
-        let mut meta_vertices =
-            Vec::with_capacity(outputs.iter().map(|(meta, _, _)| meta.len()).sum());
+        // Each task's meta-vertices stay in the task's own vector. Written in
+        // task order, the segments get the same dense path ids a single
+        // concatenated vector would, without a partition's worth of copying.
+        let mut meta_segments = Vec::with_capacity(outputs.len());
+        let mut claimed_slots = Vec::with_capacity(outputs.len());
         let mut input_non_diagonal_edges = 0;
         let mut pre_reinserted_edges = 0u64;
-        for (local_meta, local_input, local_emitted) in outputs {
-            meta_vertices.extend(local_meta);
+        for (local_meta, local_claimed, local_input, local_emitted) in outputs {
+            if !local_meta.is_empty() {
+                meta_segments.push(local_meta);
+            }
+            if !local_claimed.is_empty() {
+                claimed_slots.push(local_claimed);
+            }
             input_non_diagonal_edges += local_input;
             pre_reinserted_edges += local_emitted;
         }
-        let scan = PartitionColumnScanOutput {
-            edges: Vec::new(),
-            meta_vertices,
+        let scan = BlockedColumnScan {
+            meta_segments,
+            claimed_slots,
             input_non_diagonal_edges,
         };
         timings.gather += gather_started.elapsed();
         let phase = Instant::now();
-        let contracted =
+        let mut contracted =
             Self::finish_atomic_partition(partition, threads, table, pool, diagonal, scan);
         timings.finish += phase.elapsed();
-        let mut contracted = contracted;
         contracted.stats.output_edges += pre_reinserted_edges;
         Ok((contracted, pre_reinserted_edges))
+    }
+
+    /// Writes out everything still buffered for column `partition`, then
+    /// hands the appenders' extents over to the matrix.
+    ///
+    /// Each block's own buffer flushes before its appender's, so the merged
+    /// extent list stays in write order. The column's blocks lie in separate
+    /// files, one per row under the default axis, so the blocks flush in
+    /// parallel; the hand-over that follows touches no file.
+    fn flush_blocked_column<const K: usize>(
+        matrix: &mut BlockedEdgeMatrix<K>,
+        appenders: &ConcurrentBlockedEdgeWriters,
+        partition: usize,
+        pool: &ThreadPool,
+    ) -> Result<(), SerialCollationError> {
+        let stride = matrix.partition_count();
+        let containers = Arc::clone(&matrix.containers);
+        let column = matrix
+            .blocks
+            .chunks_mut(stride)
+            .take(partition + 1)
+            .enumerate()
+            .map(|(row, blocks)| (row * stride + partition, &mut blocks[partition]))
+            .collect::<Vec<_>>();
+        pool.install(|| {
+            column.into_par_iter().try_for_each(|(block_index, block)| {
+                flush_blocked_edge_block(&containers, block_index, block)?;
+                appenders.flush_block(block_index)
+            })
+        })?;
+        for row in 0..=partition {
+            let added = appenders.merge_block_into(matrix, row, partition)?;
+            if added != 0 {
+                matrix.stats.edges += added as u64;
+                matrix.stats.phi_edges += u64::from(row == 0) * added as u64;
+                matrix.stats.diagonal_edges += u64::from(row == partition) * added as u64;
+            }
+        }
+        Ok(())
     }
 
     fn finish_atomic_partition<const K: usize>(
@@ -3622,12 +3747,16 @@ impl SerialDiscontinuityContractor {
         table: &PartitionTable<K>,
         pool: &ThreadPool,
         diagonal: DiagonalCompression<K>,
-        scan: PartitionColumnScanOutput<K>,
-    ) -> PartitionContraction<K> {
-        let mut edges = scan.edges;
+        scan: BlockedColumnScan<K>,
+    ) -> BlockedPartitionContraction<K> {
+        let mut edges = Vec::new();
         let mut expansion_edges = Vec::new();
-        let mut meta_vertices = scan.meta_vertices;
-        meta_vertices.extend(diagonal.meta_vertices);
+        // The diagonal's and the sweep's meta-vertices follow the scan's as
+        // segments of their own, in the order one vector would have held them.
+        let mut meta_segments = scan.meta_segments;
+        if !diagonal.meta_vertices.is_empty() {
+            meta_segments.push(diagonal.meta_vertices);
+        }
         let mut phantom_edges = 0u64;
 
         let diagonal_chunk = diagonal.edges.len().div_ceil(threads.max(1)).max(1);
@@ -3702,11 +3831,13 @@ impl SerialDiscontinuityContractor {
         for (local_edges, local_expansion, local_meta, local_phantoms) in diagonal_outputs {
             edges.extend(local_edges);
             expansion_edges.extend(local_expansion);
-            meta_vertices.extend(local_meta);
+            if !local_meta.is_empty() {
+                meta_segments.push(local_meta);
+            }
             phantom_edges += local_phantoms;
         }
 
-        let phantom_outputs = table.map_live_chunks(threads, pool, |entries| {
+        let phantom_outputs = table.drain_claimed(&scan.claimed_slots, pool, |entries| {
             let mut local_edges = Vec::new();
             let mut local_expansion = Vec::new();
             let mut local_meta = Vec::new();
@@ -3748,23 +3879,25 @@ impl SerialDiscontinuityContractor {
         for (local_edges, local_expansion, local_meta, local_phantoms) in phantom_outputs {
             edges.extend(local_edges);
             expansion_edges.extend(local_expansion);
-            meta_vertices.extend(local_meta);
+            if !local_meta.is_empty() {
+                meta_segments.push(local_meta);
+            }
             phantom_edges += local_phantoms;
         }
-        PartitionContraction {
-            partition,
+        let meta_vertices = meta_segments.iter().map(Vec::len).sum::<usize>();
+        BlockedPartitionContraction {
             compressed_diagonal_edges: diagonal.expansion_edges,
             expansion_edges,
             stats: PartitionContractionStats {
                 input_non_diagonal_edges: scan.input_non_diagonal_edges,
                 compressed_diagonal_edges: diagonal.stats.compressed_edges,
                 output_edges: edges.len() as u64,
-                meta_vertices: meta_vertices.len() as u64,
+                meta_vertices: meta_vertices as u64,
                 phantom_edges,
                 isolated_cordless_cycles: diagonal.stats.isolated_cordless_cycles,
             },
             edges,
-            meta_vertices,
+            meta_segments,
         }
     }
 
@@ -3808,6 +3941,7 @@ impl SerialDiscontinuityContractor {
             path: meta_vertex_dir.clone(),
             source,
         })?;
+        let mut meta_writer = MetaVertexBucketWriter::<K>::spawn(&meta_vertex_dir)?;
         let mut meta_vertex_count = 0u64;
         let mut meta_vertices_per_partition = vec![0usize; partition_count];
         let mut diagonal_ends =
@@ -3899,16 +4033,15 @@ impl SerialDiscontinuityContractor {
             stats.reinserted_edges += reinserted;
             reinsert_elapsed += phase_started.elapsed();
             let meta_write_started = Instant::now();
-            write_meta_vertex_bucket_parallel(
-                &meta_vertex_dir,
-                partition,
-                &contracted.meta_vertices,
-                meta_vertex_count,
-                &contraction_pool,
-            )?;
+            let partition_meta_vertices = contracted.stats.meta_vertices;
+            meta_writer.submit(MetaVertexBucketJob {
+                bucket_id: partition,
+                path_id_base: meta_vertex_count,
+                segments: contracted.meta_segments,
+            })?;
             meta_write_elapsed += meta_write_started.elapsed();
-            meta_vertex_count += contracted.meta_vertices.len() as u64;
-            meta_vertices_per_partition[partition] += contracted.meta_vertices.len();
+            meta_vertex_count += partition_meta_vertices;
+            meta_vertices_per_partition[partition] += partition_meta_vertices as usize;
             for row in &mut column.blocks[..=partition] {
                 row[partition].clear();
             }
@@ -3928,19 +4061,23 @@ impl SerialDiscontinuityContractor {
         }
         working.flush_all_with_threads(threads)?;
         let block_flush_elapsed = flush_started.elapsed();
+        // Expansion reads the meta-vertex buckets, so the writer must be done.
+        let meta_wait_started = Instant::now();
+        let meta_writer_busy = meta_writer.finish()?;
+        meta_write_elapsed += meta_wait_started.elapsed();
         eprintln!(
-            "cuttlefish: blocked contraction detail: setup {:.3}s, partition contraction {:.3}s, reinsertion {:.3}s, meta write {:.3}s, block flush {:.3}s",
+            "cuttlefish: blocked contraction detail: setup {:.3}s, partition contraction {:.3}s, reinsertion {:.3}s, meta write {:.3}s (writer thread busy {:.3}s), block flush {:.3}s",
             setup_elapsed.as_secs_f64(),
             partition_contract_elapsed.as_secs_f64(),
             reinsert_elapsed.as_secs_f64(),
             meta_write_elapsed.as_secs_f64(),
+            meta_writer_busy.as_secs_f64(),
             block_flush_elapsed.as_secs_f64(),
         );
         {
             eprintln!(
-                "cuttlefish: fused contraction phases: column flush {:.3}s, table clear {:.3}s, diagonal {:.3}s, raw read {:.3}s, table scan {:.3}s, scan/diagonal join wall {:.3}s, task setup {:.3}s, gather {:.3}s, finalize {:.3}s",
+                "cuttlefish: fused contraction phases: column flush {:.3}s, diagonal {:.3}s, raw read {:.3}s, table scan {:.3}s, scan/diagonal join wall {:.3}s, task setup {:.3}s, gather {:.3}s, finalize {:.3}s",
                 direct_timings.flush.as_secs_f64(),
-                direct_timings.clear.as_secs_f64(),
                 direct_timings.diagonal.as_secs_f64(),
                 direct_timings.read.as_secs_f64(),
                 direct_timings.scan.as_secs_f64(),
@@ -4219,146 +4356,61 @@ impl SerialDiscontinuityExpander {
         CompactExpansionPathInfo::new(source.path_id, rank, exit_side, source.is_cycle())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn expand_non_diagonal_raw<const K: usize>(
+    /// Expands every edge of row `partition` that the path-info table can now
+    /// resolve, in one parallel pass over three kinds of block: the row's own
+    /// blocks, whose far vertices are inferred and appended to their
+    /// partitions' path-info buckets, and the original diagonal and φ
+    /// blocks, which only emit.
+    ///
+    /// Each task reads its own record-aligned piece of a block and expands it
+    /// at once, as contraction's column scan does, so no block is read whole
+    /// by one thread first; on a pangenome of 15 Gbp at k = 63 the φ block
+    /// alone averages about 180 MB a partition. Records are decoded in place,
+    /// never materialised as `DiscontinuityEdge<K>` blocks, which cost 2.46 s
+    /// against 0.17 s at k = 55 when the wide arm did. Nothing here writes
+    /// the table, so the three kinds share the pass.
+    ///
+    /// Returns what the partition yielded and the time spent planning its
+    /// reads.
+    fn expand_partition_edges<const K: usize>(
         matrix: &BlockedEdgeMatrix<K>,
         partition: usize,
-        map: &ExpansionPathInfoTable<K>,
-        vertex_path_info_dir: &Path,
-        edge_writers: &ConcurrentStitchedCoordWriters<'_>,
-        ranges: &[ExternalLocalUnitigRange],
-        range_index: &ExternalRangeIndex,
-        ranges_per_bucket: usize,
-        error_path: &Path,
+        context: &ExpansionEmitContext<'_, '_, K>,
         pool: &ThreadPool,
-    ) -> Result<ExpandedPartition<K>, SerialCollationError> {
-        // Expansion reads row `partition`, which under the default row axis is
-        // one whole container, so this is the phase that streams: a single
-        // front-to-back sweep, demultiplexed by extent. The tasks below carry
-        // their own `col`, so nothing needs a block's records to be contiguous
-        // and the sweep costs no reassembly.
-        let blocks = (partition + 1..matrix.partition_count())
-            .filter_map(|col| {
-                let block_id = matrix.block_index(partition, col);
-                let block = &matrix.blocks[block_id];
-                (block.edges != 0).then_some((col, block_id))
-            })
-            .collect::<Vec<_>>();
-        let pass_inputs = blocks
-            .iter()
-            .map(|(_, block_id)| (*block_id, matrix.blocks[*block_id].extents.as_slice()))
-            .collect::<Vec<_>>();
-        let pass = pool.install(|| matrix.containers.read_pass(&pass_inputs))?;
-        let mut tasks = Vec::new();
-        for (slot, bytes) in pass.extents() {
-            let (col, block_id) = blocks[slot];
-            let record_len = matrix.blocks[block_id].record_len;
-            if bytes.len() % record_len != 0 {
-                return Err(SerialCollationError::MalformedCoordBucket(
-                    matrix.containers.path_for(block_id),
-                ));
-            }
-            let bytes_per_task = (1024 * 1024 / record_len).max(1) * record_len;
-            for chunk in bytes.chunks(bytes_per_task) {
-                tasks.push((col, record_len, chunk));
+    ) -> Result<(ExpandedPartition<K>, Duration), SerialCollationError> {
+        let setup_started = Instant::now();
+        let mut ordered = Vec::new();
+        for col in partition + 1..matrix.partition_count() {
+            let block_id = matrix.block_index(partition, col);
+            if matrix.blocks[block_id].edges != 0 {
+                matrix.push_block_read_tasks(block_id, ExpansionBlock::Row(col), &mut ordered)?;
             }
         }
-        for (col, block_id) in blocks.iter().copied() {
-            let block = &matrix.blocks[block_id];
-            let bytes_per_task = (1024 * 1024 / block.record_len).max(1) * block.record_len;
-            for chunk in block.buffer.chunks(bytes_per_task) {
-                tasks.push((col, block.record_len, chunk));
+        for (block_id, kind) in [
+            (
+                matrix.block_index(partition, partition),
+                ExpansionBlock::Diagonal,
+            ),
+            (matrix.block_index(0, partition), ExpansionBlock::Phi),
+        ] {
+            if matrix.blocks[block_id].edges != 0 {
+                matrix.push_block_read_tasks(block_id, kind, &mut ordered)?;
             }
         }
+        ordered.sort_unstable_by_key(|task| task.key);
+        let setup_elapsed = setup_started.elapsed();
+        let bucket_count = context.edge_writers.writers.len();
         let outputs = pool.install(|| {
-            tasks
+            ordered
                 .into_par_iter()
                 .map_init(
-                    || {
-                        (
-                            Vec::<u8>::new(),
-                            (0..edge_writers.writers.len())
-                                .map(|_| Vec::<StitchedCoordRecord>::new())
-                                .collect::<Vec<_>>(),
-                            Vec::<usize>::new(),
-                        )
+                    || ExpansionScratch {
+                        read: vec![0u8; BLOCK_READ_TASK_BYTES],
+                        vertex_records: Vec::new(),
+                        path_records: (0..bucket_count).map(|_| Vec::new()).collect(),
+                        used_path_buckets: Vec::new(),
                     },
-                    |(vertex_records, path_records, used_path_buckets),
-                     (col, record_len, bytes)| {
-                        vertex_records.clear();
-                        debug_assert!(used_path_buckets.is_empty());
-                        let mut phantoms = Vec::new();
-                        let mut unresolved = 0u64;
-                        let mut inferred = 0u64;
-                        let mut emitted = 0u64;
-                        for encoded in bytes.chunks_exact(record_len) {
-                            let edge = decode_discontinuity_edge::<K>(encoded);
-                            let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
-                                (edge.first, edge.second)
-                            else {
-                                continue;
-                            };
-                            let Some(x_info) = map.get_compact(x.vertex) else {
-                                unresolved += 1;
-                                continue;
-                            };
-                            let y_info = Self::infer_compact(x_info, x.side, y.side, edge.weight);
-                            if y_info.rank() > 0 {
-                                append_encoded_compact_vertex_path_info::<K>(
-                                    vertex_records,
-                                    y.vertex,
-                                    y_info,
-                                );
-                                inferred += 1;
-                            }
-                            if edge.weight == 1 {
-                                let record = stitched_record_from_compact_edge_path_info(
-                                    &edge,
-                                    compact_edge_path_info(&edge, x_info, y_info),
-                                    error_path,
-                                )?;
-                                if let Some(phantom) = edge.phantom_unitig {
-                                    phantoms.push((record, phantom));
-                                } else {
-                                    let bucket_id = edge_path_info_bucket(
-                                        &edge,
-                                        ranges,
-                                        range_index,
-                                        ranges_per_bucket,
-                                    )
-                                    .ok_or_else(|| {
-                                        SerialCollationError::MalformedCoordBucket(
-                                            error_path.to_path_buf(),
-                                        )
-                                    })?;
-                                    let bucket = &mut path_records[bucket_id];
-                                    if bucket.is_empty() {
-                                        used_path_buckets.push(bucket_id);
-                                    }
-                                    bucket.push(record);
-                                }
-                                emitted += 1;
-                            }
-                        }
-                        if !vertex_records.is_empty() {
-                            let path = vertex_path_info_bucket_path(vertex_path_info_dir, col);
-                            let mut file = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&path)
-                                .map_err(|source| SerialCollationError::Io {
-                                    path: path.clone(),
-                                    source,
-                                })?;
-                            file.write_all(vertex_records)
-                                .map_err(|source| SerialCollationError::Io { path, source })?;
-                        }
-                        for bucket_id in used_path_buckets.drain(..) {
-                            edge_writers.write_path_records(bucket_id, &path_records[bucket_id])?;
-                            path_records[bucket_id].clear();
-                        }
-                        Ok::<_, SerialCollationError>((phantoms, unresolved, inferred, emitted))
-                    },
+                    |scratch, task| Self::expand_read_task(task, scratch, context),
                 )
                 .collect::<Result<Vec<_>, SerialCollationError>>()
         })?;
@@ -4372,6 +4424,163 @@ impl SerialDiscontinuityExpander {
             inferred += local_inferred;
             emitted += local_emitted;
         }
+        Ok(((phantoms, unresolved, inferred, emitted), setup_elapsed))
+    }
+
+    /// Expands one read task of `expand_partition_edges`.
+    fn expand_read_task<const K: usize>(
+        task: KeyedReadTask<'_, ExpansionBlock>,
+        scratch: &mut ExpansionScratch,
+        context: &ExpansionEmitContext<'_, '_, K>,
+    ) -> Result<ExpandedPartition<K>, SerialCollationError> {
+        let ExpansionScratch {
+            read,
+            vertex_records,
+            path_records,
+            used_path_buckets,
+        } = scratch;
+        let read_started = Instant::now();
+        let bytes = task.source.bytes(read)?;
+        ExpansionIoTimes::add(&context.io.block_reads, read_started.elapsed());
+        let map = context.map;
+        let error_path = context.error_path;
+        vertex_records.clear();
+        debug_assert!(used_path_buckets.is_empty());
+        let mut phantoms = Vec::new();
+        let mut unresolved = 0u64;
+        let mut inferred = 0u64;
+        let mut emitted = 0u64;
+        for encoded in bytes.chunks_exact(task.record_len) {
+            let edge = decode_discontinuity_edge::<K>(encoded);
+            let record = match task.tag {
+                ExpansionBlock::Row(_) => {
+                    let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
+                        (edge.first, edge.second)
+                    else {
+                        continue;
+                    };
+                    let Some(x_info) = map.get_compact(x.vertex) else {
+                        unresolved += 1;
+                        continue;
+                    };
+                    let y_info = Self::infer_compact(x_info, x.side, y.side, edge.weight);
+                    if y_info.rank() > 0 {
+                        append_encoded_compact_vertex_path_info::<K>(
+                            vertex_records,
+                            y.vertex,
+                            y_info,
+                        );
+                        inferred += 1;
+                    }
+                    if edge.weight != 1 {
+                        continue;
+                    }
+                    stitched_record_from_compact_edge_path_info(
+                        &edge,
+                        compact_edge_path_info(&edge, x_info, y_info),
+                        error_path,
+                    )?
+                }
+                ExpansionBlock::Diagonal => {
+                    if edge.weight != 1 {
+                        continue;
+                    }
+                    let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
+                        (edge.first, edge.second)
+                    else {
+                        continue;
+                    };
+                    if K <= 31 {
+                        let Some(x_info) = map.get_compact(x.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        let y_info = Self::infer_compact(x_info, x.side, y.side, edge.weight);
+                        stitched_record_from_compact_edge_path_info(
+                            &edge,
+                            compact_edge_path_info(&edge, x_info, y_info),
+                            error_path,
+                        )?
+                    } else {
+                        let Some(x_info) = map.get(x.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        let y_info = Self::infer(x_info, x.side, y.side, edge.weight);
+                        stitched_record_from_edge_path_info(
+                            &edge,
+                            edge_path_info(&edge, x_info, y_info),
+                            error_path,
+                        )?
+                    }
+                }
+                ExpansionBlock::Phi => {
+                    if edge.weight != 1 {
+                        continue;
+                    }
+                    let (MatrixEndpoint::Phi, MatrixEndpoint::Vertex(v)) =
+                        (edge.first, edge.second)
+                    else {
+                        continue;
+                    };
+                    if K <= 31 {
+                        let Some(v_info) = map.get_compact(v.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        stitched_record_from_compact_edge_path_info(
+                            &edge,
+                            compact_phi_edge_path_info(&edge, v_info),
+                            error_path,
+                        )?
+                    } else {
+                        let Some(v_info) = map.get(v.vertex) else {
+                            unresolved += 1;
+                            continue;
+                        };
+                        stitched_record_from_edge_path_info(
+                            &edge,
+                            phi_edge_path_info(&edge, v_info),
+                            error_path,
+                        )?
+                    }
+                }
+            };
+            emitted += 1;
+            if let Some(phantom) = edge.phantom_unitig {
+                phantoms.push((record, phantom));
+            } else {
+                let bucket_id = edge_path_info_bucket(
+                    &edge,
+                    context.ranges,
+                    context.range_index,
+                    context.ranges_per_bucket,
+                )
+                .ok_or_else(|| {
+                    SerialCollationError::MalformedCoordBucket(error_path.to_path_buf())
+                })?;
+                let bucket = &mut path_records[bucket_id];
+                if bucket.is_empty() {
+                    used_path_buckets.push(bucket_id);
+                }
+                bucket.push(record);
+            }
+        }
+        if let ExpansionBlock::Row(col) = task.tag
+            && !vertex_records.is_empty()
+        {
+            context
+                .path_info_files
+                .append(col, vertex_records, context.io)?;
+        }
+        let started = Instant::now();
+        for bucket_id in used_path_buckets.drain(..) {
+            context
+                .edge_writers
+                .write_path_records(bucket_id, &path_records[bucket_id])?;
+            path_records[bucket_id].clear();
+        }
+        ExpansionIoTimes::add(&context.io.path_record_writes, started.elapsed());
         Ok((phantoms, unresolved, inferred, emitted))
     }
 
@@ -4406,9 +4615,6 @@ impl SerialDiscontinuityExpander {
             .map_err(|_| SerialCollationError::WorkerPanic)?;
 
         let partition_count = contraction.vertex_partitions + 1;
-        let vertex_path_info_dir = contraction.meta_vertex_dir.clone();
-        let mut vertex_writers =
-            VertexPathInfoBucketWriters::<K>::open_existing(&vertex_path_info_dir, partition_count);
         let meta_vertices_per_partition = &contraction.meta_vertices_per_partition;
         let seed_vertices = contraction.meta_vertex_count;
 
@@ -4422,8 +4628,29 @@ impl SerialDiscontinuityExpander {
             path: edge_path_info_dir.clone(),
             source,
         })?;
-        let edge_writers =
-            ConcurrentStitchedCoordWriters::new(&edge_path_info_dir, bucket_count, threads);
+        let edge_writeback = writeback::choice_for(&edge_path_info_dir).and_then(|reason| {
+            let started = Writeback::start(PATH_RECORD_WRITEBACK_WINDOW);
+            if started.is_some() {
+                eprintln!(
+                    "cuttlefish: expansion starts writing its path records back as it writes them, at most {} MiB in flight: {reason}",
+                    PATH_RECORD_WRITEBACK_WINDOW >> 20,
+                );
+            }
+            started
+        });
+        let edge_writers = ConcurrentStitchedCoordWriters::new(
+            &edge_path_info_dir,
+            bucket_count,
+            threads,
+            edge_writeback,
+        );
+        let mut path_info_files = VertexPathInfoFiles::for_expansion(
+            &contraction.meta_vertex_dir,
+            partition_count,
+            bucket_count,
+            &expansion_pool,
+        )?;
+        let mut path_info_closer = BackgroundFileCloser::default();
         let range_index = ExternalRangeIndex::new(ranges);
         let mut phantom_records = Vec::new();
         let mut unresolved_edges = 0u64;
@@ -4446,39 +4673,29 @@ impl SerialDiscontinuityExpander {
             map.capacity(),
             map.slot_size(),
         );
-        let mut row_load_elapsed = Duration::default();
+        let mut read_planning_elapsed = Duration::default();
         let mut path_info_load_elapsed = Duration::default();
         let mut path_info_read_elapsed = Duration::default();
         let mut path_info_insert_elapsed = Duration::default();
         let mut path_info_clear_elapsed = Duration::default();
         let mut compressed_diagonal_elapsed = Duration::default();
-        let mut non_diagonal_elapsed = Duration::default();
-        let mut original_edge_elapsed = Duration::default();
+        let mut edge_pass_elapsed = Duration::default();
+        let io_times = ExpansionIoTimes::default();
         let expansion_work_started = Instant::now();
 
         // Indexes several per-partition arrays and drives the matrix by
         // partition id, so the counter is the subject here, not an iterator.
         #[allow(clippy::needless_range_loop)]
         for partition in 1..partition_count {
-            let row_load_started = Instant::now();
-            // Only the diagonal block is materialized. The rest of the row is
-            // streamed and decoded in place by `expand_non_diagonal_raw`,
-            // which is what keeps this phase from paying for a whole row of
-            // `DiscontinuityEdge<K>` -- 2.46 s against 0.17 s at k = 55 when
-            // the wide arm materialized instead.
-            let diagonal_block = matrix.read_flushed_block(partition, partition)?;
-            row_load_elapsed += row_load_started.elapsed();
-            let diagonal_block = &diagonal_block;
             let phase_started = Instant::now();
             map.clear();
             path_info_clear_elapsed += phase_started.elapsed();
-            vertex_writers.flush_bucket(partition)?;
-            read_vertex_path_info_bucket_into::<K>(
-                &vertex_path_info_dir,
+            path_info_files.load_into::<K>(
                 partition,
                 error_path,
                 &map,
                 &expansion_pool,
+                &mut path_info_closer,
                 &mut path_info_read_elapsed,
                 &mut path_info_insert_elapsed,
             )?;
@@ -4523,230 +4740,45 @@ impl SerialDiscontinuityExpander {
             compressed_diagonal_elapsed += phase_started.elapsed();
 
             let phase_started = Instant::now();
-            let (local_phantoms, local_unresolved, local_inferred, local_edge_infos) =
-                Self::expand_non_diagonal_raw(
-                    matrix,
-                    partition,
-                    &map,
-                    &vertex_path_info_dir,
-                    &edge_writers,
-                    ranges,
-                    &range_index,
-                    ranges_per_bucket,
-                    error_path,
-                    &expansion_pool,
-                )?;
+            let context = ExpansionEmitContext {
+                map: &map,
+                path_info_files: &path_info_files,
+                edge_writers: &edge_writers,
+                ranges,
+                range_index: &range_index,
+                ranges_per_bucket,
+                error_path,
+                io: &io_times,
+            };
+            let ((local_phantoms, local_unresolved, local_inferred, local_edge_infos), planning) =
+                Self::expand_partition_edges(matrix, partition, &context, &expansion_pool)?;
+            read_planning_elapsed += planning;
             phantom_records.extend(local_phantoms);
             unresolved_edges += local_unresolved;
             inferred_vertices += local_inferred;
             edge_path_infos += local_edge_infos;
-            non_diagonal_elapsed += phase_started.elapsed();
-
-            let phase_started = Instant::now();
-            let diagonal_records_per_chunk =
-                (1024 * 1024 / std::mem::size_of::<DiscontinuityEdge<K>>()).max(1);
-            let diagonal_outputs = expansion_pool.install(|| {
-                diagonal_block
-                    .par_chunks(diagonal_records_per_chunk)
-                    .map(|edges| {
-                        let mut records = (0..bucket_count)
-                            .map(|_| None::<Vec<StitchedCoordRecord>>)
-                            .collect::<Vec<_>>();
-                        let mut used_buckets = Vec::new();
-                        let mut phantoms = Vec::new();
-                        let mut local_unresolved = 0u64;
-                        let mut local_emitted = 0u64;
-                        for edge in edges {
-                            if edge.weight != 1 {
-                                continue;
-                            }
-                            let (MatrixEndpoint::Vertex(x), MatrixEndpoint::Vertex(y)) =
-                                (edge.first, edge.second)
-                            else {
-                                continue;
-                            };
-                            let record = if K <= 31 {
-                                let Some(x_info) = map.get_compact(x.vertex) else {
-                                    local_unresolved += 1;
-                                    continue;
-                                };
-                                let y_info =
-                                    Self::infer_compact(x_info, x.side, y.side, edge.weight);
-                                stitched_record_from_compact_edge_path_info(
-                                    edge,
-                                    compact_edge_path_info(edge, x_info, y_info),
-                                    error_path,
-                                )?
-                            } else {
-                                let Some(x_info) = map.get(x.vertex) else {
-                                    local_unresolved += 1;
-                                    continue;
-                                };
-                                let y_info = Self::infer(x_info, x.side, y.side, edge.weight);
-                                stitched_record_from_edge_path_info(
-                                    edge,
-                                    edge_path_info(edge, x_info, y_info),
-                                    error_path,
-                                )?
-                            };
-                            if let Some(phantom) = edge.phantom_unitig {
-                                phantoms.push((record, phantom));
-                            } else {
-                                let bucket_id = edge_path_info_bucket(
-                                    edge,
-                                    ranges,
-                                    &range_index,
-                                    ranges_per_bucket,
-                                )
-                                .ok_or_else(|| {
-                                    SerialCollationError::MalformedCoordBucket(
-                                        error_path.to_path_buf(),
-                                    )
-                                })?;
-                                let bucket = &mut records[bucket_id];
-                                if bucket.is_none() {
-                                    *bucket = Some(Vec::new());
-                                    used_buckets.push(bucket_id);
-                                }
-                                bucket
-                                    .as_mut()
-                                    .expect("edge bucket was just initialized")
-                                    .push(record);
-                            }
-                            local_emitted += 1;
-                        }
-                        for bucket_id in used_buckets {
-                            edge_writers.write_path_records(
-                                bucket_id,
-                                records[bucket_id]
-                                    .as_deref()
-                                    .expect("used edge bucket is initialized"),
-                            )?;
-                        }
-                        Ok::<_, SerialCollationError>((phantoms, local_unresolved, local_emitted))
-                    })
-                    .collect::<Result<Vec<_>, SerialCollationError>>()
-            })?;
-            for (phantoms, local_unresolved, local_emitted) in diagonal_outputs {
-                phantom_records.extend(phantoms);
-                unresolved_edges += local_unresolved;
-                edge_path_infos += local_emitted;
-            }
-
-            let phi_index = matrix.block_index(0, partition);
-            let phi_block = &matrix.blocks[phi_index];
-            if phi_block.edges != 0 {
-                let bytes = matrix
-                    .containers
-                    .read_block(phi_index, &phi_block.extents)?;
-                if bytes.len() + phi_block.buffer.len() != phi_block.edges * phi_block.record_len {
-                    return Err(SerialCollationError::MalformedCoordBucket(
-                        matrix.containers.path_for(phi_index),
-                    ));
-                }
-                let records_per_chunk = (1024 * 1024 / phi_block.record_len).max(1);
-                let bytes_per_chunk = records_per_chunk * phi_block.record_len;
-                let phi_outputs = expansion_pool.install(|| {
-                    bytes
-                        .par_chunks(bytes_per_chunk)
-                        .chain(phi_block.buffer.par_chunks(bytes_per_chunk))
-                        .map(|chunk| {
-                            let mut records = (0..bucket_count)
-                                .map(|_| None::<Vec<StitchedCoordRecord>>)
-                                .collect::<Vec<_>>();
-                            let mut used_buckets = Vec::new();
-                            let mut phantoms = Vec::new();
-                            let mut local_unresolved = 0u64;
-                            let mut local_emitted = 0u64;
-                            for encoded in chunk.chunks_exact(phi_block.record_len) {
-                                let edge = decode_discontinuity_edge::<K>(encoded);
-                                if edge.weight != 1 {
-                                    continue;
-                                }
-                                let (MatrixEndpoint::Phi, MatrixEndpoint::Vertex(v)) =
-                                    (edge.first, edge.second)
-                                else {
-                                    continue;
-                                };
-                                let record = if K <= 31 {
-                                    let Some(v_info) = map.get_compact(v.vertex) else {
-                                        local_unresolved += 1;
-                                        continue;
-                                    };
-                                    stitched_record_from_compact_edge_path_info(
-                                        &edge,
-                                        compact_phi_edge_path_info(&edge, v_info),
-                                        error_path,
-                                    )?
-                                } else {
-                                    let Some(v_info) = map.get(v.vertex) else {
-                                        local_unresolved += 1;
-                                        continue;
-                                    };
-                                    stitched_record_from_edge_path_info(
-                                        &edge,
-                                        phi_edge_path_info(&edge, v_info),
-                                        error_path,
-                                    )?
-                                };
-                                if let Some(phantom) = edge.phantom_unitig {
-                                    phantoms.push((record, phantom));
-                                } else {
-                                    let bucket_id = edge_path_info_bucket(
-                                        &edge,
-                                        ranges,
-                                        &range_index,
-                                        ranges_per_bucket,
-                                    )
-                                    .ok_or_else(|| {
-                                        SerialCollationError::MalformedCoordBucket(
-                                            error_path.to_path_buf(),
-                                        )
-                                    })?;
-                                    let bucket = &mut records[bucket_id];
-                                    if bucket.is_none() {
-                                        *bucket = Some(Vec::new());
-                                        used_buckets.push(bucket_id);
-                                    }
-                                    bucket
-                                        .as_mut()
-                                        .expect("edge bucket was just initialized")
-                                        .push(record);
-                                }
-                                local_emitted += 1;
-                            }
-                            for bucket_id in used_buckets {
-                                edge_writers.write_path_records(
-                                    bucket_id,
-                                    records[bucket_id]
-                                        .as_deref()
-                                        .expect("used edge bucket is initialized"),
-                                )?;
-                            }
-                            Ok::<_, SerialCollationError>((
-                                phantoms,
-                                local_unresolved,
-                                local_emitted,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, SerialCollationError>>()
-                })?;
-                for (phantoms, local_unresolved, local_emitted) in phi_outputs {
-                    phantom_records.extend(phantoms);
-                    unresolved_edges += local_unresolved;
-                    edge_path_infos += local_emitted;
-                }
-            }
-            original_edge_elapsed += phase_started.elapsed();
+            edge_pass_elapsed += phase_started.elapsed();
         }
 
-        drop(vertex_writers);
+        // Every partition has loaded its file, so none is open but those still
+        // closing.
+        drop(path_info_files);
+        let closes_started = Instant::now();
+        let (closed_files, close_time) = path_info_closer.finish();
+        if closed_files > 0 {
+            eprintln!(
+                "cuttlefish: expansion closed its {} path-info file(s) on background threads, {:.3}s summed; waited {:.3}s after the last partition",
+                closed_files,
+                close_time.as_secs_f64(),
+                closes_started.elapsed().as_secs_f64(),
+            );
+        }
         eprintln!(
-            "cuttlefish: blocked expansion detail: row load/decode {:.3}s, propagation/emission {:.3}s",
-            row_load_elapsed.as_secs_f64(),
+            "cuttlefish: blocked expansion detail: read planning {:.3}s, propagation/emission {:.3}s",
+            read_planning_elapsed.as_secs_f64(),
             expansion_work_started
                 .elapsed()
-                .saturating_sub(row_load_elapsed)
+                .saturating_sub(read_planning_elapsed)
                 .as_secs_f64()
         );
         eprintln!(
@@ -4756,13 +4788,42 @@ impl SerialDiscontinuityExpander {
             path_info_insert_elapsed.as_secs_f64(),
         );
         eprintln!(
-            "cuttlefish: blocked expansion phases: path-info load {:.3}s, compressed diagonal {:.3}s, non-diagonal {:.3}s, original diagonal/phi {:.3}s",
+            "cuttlefish: blocked expansion phases: path-info load {:.3}s, compressed diagonal {:.3}s, row, diagonal and phi edges {:.3}s",
             path_info_load_elapsed.as_secs_f64(),
             compressed_diagonal_elapsed.as_secs_f64(),
-            non_diagonal_elapsed.as_secs_f64(),
-            original_edge_elapsed.as_secs_f64(),
+            edge_pass_elapsed.as_secs_f64(),
         );
-        let mut record_manifest = edge_writers.finish(&expansion_pool)?;
+        eprintln!(
+            "cuttlefish: blocked expansion edge I/O, summed over workers: block reads {:.3}s, path-info appends {:.3}s (open {:.3}s, write {:.3}s, close {:.3}s; {} appends, {:.1} MB), path records {:.3}s",
+            ExpansionIoTimes::seconds(&io_times.block_reads),
+            ExpansionIoTimes::seconds(&io_times.append_opens)
+                + ExpansionIoTimes::seconds(&io_times.append_writes)
+                + ExpansionIoTimes::seconds(&io_times.append_closes),
+            ExpansionIoTimes::seconds(&io_times.append_opens),
+            ExpansionIoTimes::seconds(&io_times.append_writes),
+            ExpansionIoTimes::seconds(&io_times.append_closes),
+            io_times.appends.load(Ordering::Relaxed),
+            io_times.appended_bytes.load(Ordering::Relaxed) as f64 / 1e6,
+            ExpansionIoTimes::seconds(&io_times.path_record_writes),
+        );
+        let finish_started = Instant::now();
+        let (mut record_manifest, writeback) = edge_writers.finish(&expansion_pool)?;
+        eprintln!(
+            "cuttlefish: expansion wrote out and closed its {} path-record file(s) in {:.3}s",
+            record_manifest.len(),
+            finish_started.elapsed().as_secs_f64(),
+        );
+        if let Some(stats) = writeback {
+            eprintln!(
+                "cuttlefish: path-record writeback started for {} range(s), {:.1} MB, while expanding; waited {:.3}s to keep within the window; {} range(s), {:.1} MB, left to the closes; {} call(s) refused",
+                stats.started,
+                stats.started_bytes as f64 / 1e6,
+                stats.waited.as_secs_f64(),
+                stats.left,
+                stats.left_bytes as f64 / 1e6,
+                stats.errors,
+            );
+        }
         record_manifest.sort_by(|left, right| {
             left.bucket_id
                 .cmp(&right.bucket_id)
@@ -4794,7 +4855,7 @@ impl SerialDiscontinuityExpander {
         let mut unresolved_edges = 0u64;
 
         for (index, meta) in contraction.meta_vertices.iter().enumerate() {
-            // Same dense-id substitution as `write_meta_vertex_bucket_parallel`:
+            // Same dense-id substitution as `write_meta_vertex_bucket`:
             // wide path ids must survive the u64 stitched-coordinate field.
             let path_id = if K <= 31 {
                 meta.vertex
@@ -6671,16 +6732,26 @@ const STITCH_COORD_HEADER_LEN: u64 = 32;
 /// [`MAX_PATH_RANK`], which the materialized record can hold.
 const STITCH_PATH_INFO_RECORD_LEN: u64 = 16;
 const STITCH_COORD_RECORD_LEN: u64 = 24;
-const MATERIALIZED_STITCH_COORD_SHARD_WRITE_BUFFER: usize = 16 * 1024;
 const FINAL_UNITIG_BUCKET_WRITE_BUFFER: usize = 128 * 1024;
 const STITCH_COORD_SHARD_WRITE_BUFFER: usize = 1024 * 1024;
 const STITCH_COORD_RECORD_WRITE_BUFFER: usize = 1024 * 1024;
+/// Bytes of expansion's path records in flight to the server at once, when
+/// [`Writeback`] sends them early: 32 record buffers. On a single-connection
+/// NFS mount that moved about 1.1 GB/s, that is about 30 ms of transfer for a
+/// read to queue behind.
+const PATH_RECORD_WRITEBACK_WINDOW: u64 = 32 * STITCH_COORD_RECORD_WRITE_BUFFER as u64;
 /// Buffer per stream -- coordinates, labels, colors -- of one materialized
 /// max-unitig shard writer. There is a writer per coordinate bucket, 1024 of
 /// them, all live for the whole map phase, so this is multiplied by roughly
 /// 3000: at 1 MiB it held about 3 GB at the colored map peak regardless of
 /// thread count.
 const MATERIALIZED_SHARD_STREAM_BUFFER: usize = 128 * 1024;
+/// Bytes a materialized shard stream gathers before the map hands them to
+/// [`Writeback`]: a call per mebibyte rather than per stream buffer.
+const MATERIALIZED_WRITEBACK_RANGE: u64 = 1024 * 1024;
+/// Bytes of the map's coordinate buckets in flight to the server at once,
+/// when [`Writeback`] sends them early: as for expansion's path records.
+const MATERIALIZED_WRITEBACK_WINDOW: u64 = PATH_RECORD_WRITEBACK_WINDOW;
 
 fn materialized_shard_stream_buffer() -> usize {
     static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -7098,51 +7169,141 @@ fn compact_rank_and_flags(rank: u64, flags: u64) -> u32 {
     u32::try_from((rank << 2) | flags).expect("vertex path rank fits in 30 bits")
 }
 
-struct VertexPathInfoBucketWriters<const K: usize> {
-    dir: PathBuf,
-    writers: Vec<Option<BufWriter<File>>>,
-    buffers: Vec<Vec<u8>>,
-    phantom: PhantomData<[(); K]>,
+/// Descriptors expansion leaves free beyond its path-info files and
+/// path-record writers, for whatever else the process opens meanwhile.
+const PATH_INFO_SPARE_DESCRIPTORS: usize = 64;
+
+/// Descriptors expansion needs to keep its path-info files open: the files,
+/// the path-record writers it opens as their buckets first fill, and a spare
+/// margin.
+fn path_info_descriptors_needed(path_info_files: usize, path_record_writers: usize) -> usize {
+    path_info_files
+        .saturating_add(path_record_writers)
+        .saturating_add(PATH_INFO_SPARE_DESCRIPTORS)
 }
 
-impl<const K: usize> VertexPathInfoBucketWriters<K> {
-    fn open_existing(dir: &Path, bucket_count: usize) -> Self {
-        let mut writers = Vec::with_capacity(bucket_count);
-        writers.resize_with(bucket_count, || None);
-        let mut buffers = Vec::with_capacity(bucket_count);
-        buffers.resize_with(bucket_count, Vec::new);
-        Self {
+/// The partitions' path-info files during expansion. A row task appends the
+/// path-info it infers for a later partition to that partition's file, and
+/// each partition loads its file at its turn.
+///
+/// When the descriptor budget allows, every file is opened once, at the
+/// start: an append reserves its range with the file's atomic end and writes
+/// there, as the edge matrix's containers do, and the partition loads through
+/// the same handle, with the end as the file's length. Otherwise each append
+/// opens the file, appends to it and closes it, and each load opens it. On
+/// NFS, opening a file that other threads are appending to is slow: the
+/// per-append opens took most of the edge pass's worker time there.
+struct VertexPathInfoFiles {
+    dir: PathBuf,
+    /// Indexed by partition. `None` once the partition has loaded its file,
+    /// and for every partition when appends open the file each time.
+    open: Vec<Option<OpenVertexPathInfoFile>>,
+}
+
+struct OpenVertexPathInfoFile {
+    path: PathBuf,
+    file: File,
+    /// The file's length so far: where the next append lands.
+    end: AtomicU64,
+}
+
+impl VertexPathInfoFiles {
+    /// Keeps partitions `1..partition_count`'s files open if the descriptors
+    /// left allow it, and logs whether they do.
+    fn for_expansion(
+        dir: &Path,
+        partition_count: usize,
+        path_record_writers: usize,
+        pool: &ThreadPool,
+    ) -> Result<Self, SerialCollationError> {
+        let files = partition_count.saturating_sub(1);
+        let free = open_file_limit().saturating_sub(current_open_file_count());
+        let needed = path_info_descriptors_needed(files, path_record_writers);
+        let keep_open = free >= needed;
+        let started = Instant::now();
+        let opened = Self::open(dir, partition_count, keep_open, pool)?;
+        if keep_open {
+            eprintln!(
+                "cuttlefish: expansion keeps its {files} path-info file(s) open, opened in {:.3}s",
+                started.elapsed().as_secs_f64()
+            );
+        } else {
+            eprintln!(
+                "cuttlefish: descriptor budget leaves {free} free, short of the {needed} needed to keep expansion's {files} path-info file(s) open; each append opens its file"
+            );
+        }
+        Ok(opened)
+    }
+
+    /// Opens partitions `1..partition_count`'s files on `pool` if
+    /// `keep_open`, creating those contraction wrote no meta-vertices to;
+    /// otherwise opens none.
+    fn open(
+        dir: &Path,
+        partition_count: usize,
+        keep_open: bool,
+        pool: &ThreadPool,
+    ) -> Result<Self, SerialCollationError> {
+        let mut open = Vec::with_capacity(partition_count);
+        open.resize_with(partition_count, || None);
+        if keep_open {
+            let files = pool.install(|| {
+                (1..partition_count)
+                    .into_par_iter()
+                    .map(|partition| {
+                        let path = vertex_path_info_bucket_path(dir, partition);
+                        let io_error = |source| SerialCollationError::Io {
+                            path: path.clone(),
+                            source,
+                        };
+                        // Not truncated: it holds the partition's meta-vertices.
+                        let file = OpenOptions::new()
+                            .read(true)
+                            .write(true)
+                            .create(true)
+                            .truncate(false)
+                            .open(&path)
+                            .map_err(io_error)?;
+                        let end = file.metadata().map_err(io_error)?.len();
+                        Ok(OpenVertexPathInfoFile {
+                            path,
+                            file,
+                            end: AtomicU64::new(end),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, SerialCollationError>>()
+            })?;
+            for (slot, file) in open.iter_mut().skip(1).zip(files) {
+                *slot = Some(file);
+            }
+        }
+        Ok(Self {
             dir: dir.to_path_buf(),
-            writers,
-            buffers,
-            phantom: PhantomData,
-        }
+            open,
+        })
     }
 
-    fn flush_bucket(&mut self, bucket_id: usize) -> Result<(), SerialCollationError> {
-        self.write_buffer(bucket_id, true)
-    }
-
-    fn write_buffer(
-        &mut self,
-        bucket_id: usize,
-        flush_writer: bool,
+    /// Appends `records`, whole path-info records, to `partition`'s file.
+    fn append(
+        &self,
+        partition: usize,
+        records: &[u8],
+        io: &ExpansionIoTimes,
     ) -> Result<(), SerialCollationError> {
-        if bucket_id >= self.writers.len() {
-            return Err(SerialCollationError::MalformedCoordBucket(self.dir.clone()));
-        }
-        if self.buffers[bucket_id].is_empty() {
-            if flush_writer && let Some(writer) = self.writers[bucket_id].as_mut() {
-                writer.flush().map_err(|source| SerialCollationError::Io {
-                    path: vertex_path_info_bucket_path(&self.dir, bucket_id),
+        if let Some(open) = self.open.get(partition).and_then(Option::as_ref) {
+            let started = Instant::now();
+            let offset = open.end.fetch_add(records.len() as u64, Ordering::Relaxed);
+            open.file
+                .write_all_at(records, offset)
+                .map_err(|source| SerialCollationError::Io {
+                    path: open.path.clone(),
                     source,
                 })?;
-            }
-            return Ok(());
-        }
-        if self.writers[bucket_id].is_none() {
-            let path = vertex_path_info_bucket_path(&self.dir, bucket_id);
-            let file = OpenOptions::new()
+            ExpansionIoTimes::add(&io.append_writes, started.elapsed());
+        } else {
+            let path = vertex_path_info_bucket_path(&self.dir, partition);
+            let started = Instant::now();
+            let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&path)
@@ -7150,28 +7311,107 @@ impl<const K: usize> VertexPathInfoBucketWriters<K> {
                     path: path.clone(),
                     source,
                 })?;
-            self.writers[bucket_id] = Some(BufWriter::with_capacity(
-                VERTEX_PATH_INFO_WRITE_BUFFER,
-                file,
-            ));
+            let opened = Instant::now();
+            file.write_all(records)
+                .map_err(|source| SerialCollationError::Io { path, source })?;
+            let written = Instant::now();
+            // Timed on its own: on NFS, a close waits for the file's writes
+            // to reach the server.
+            drop(file);
+            ExpansionIoTimes::add(&io.append_opens, opened.duration_since(started));
+            ExpansionIoTimes::add(&io.append_writes, written.duration_since(opened));
+            ExpansionIoTimes::add(&io.append_closes, written.elapsed());
         }
-        let writer = self.writers[bucket_id]
-            .as_mut()
-            .expect("vertex path-info writer was just created");
-        writer
-            .write_all(&self.buffers[bucket_id])
-            .map_err(|source| SerialCollationError::Io {
-                path: vertex_path_info_bucket_path(&self.dir, bucket_id),
-                source,
-            })?;
-        if flush_writer {
-            writer.flush().map_err(|source| SerialCollationError::Io {
-                path: vertex_path_info_bucket_path(&self.dir, bucket_id),
-                source,
-            })?;
-        }
-        self.buffers[bucket_id].clear();
+        io.appends.fetch_add(1, Ordering::Relaxed);
+        io.appended_bytes
+            .fetch_add(records.len() as u64, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Loads `partition`'s path-info into `map`. A file kept open is read
+    /// through its handle, up to its end, and then handed to `closer`.
+    #[allow(clippy::too_many_arguments)]
+    fn load_into<const K: usize>(
+        &mut self,
+        partition: usize,
+        malformed_path: &Path,
+        map: &ExpansionPathInfoTable<K>,
+        pool: &ThreadPool,
+        closer: &mut BackgroundFileCloser,
+        read_elapsed: &mut Duration,
+        insert_elapsed: &mut Duration,
+    ) -> Result<(), SerialCollationError> {
+        let Some(OpenVertexPathInfoFile { path, file, end }) =
+            self.open.get_mut(partition).and_then(Option::take)
+        else {
+            return read_vertex_path_info_bucket_into::<K>(
+                &self.dir,
+                partition,
+                malformed_path,
+                map,
+                pool,
+                read_elapsed,
+                insert_elapsed,
+            );
+        };
+        let loaded = load_vertex_path_info_into::<K>(
+            &file,
+            &path,
+            end.into_inner(),
+            malformed_path,
+            map,
+            pool,
+            read_elapsed,
+            insert_elapsed,
+        );
+        closer.close(file);
+        loaded
+    }
+}
+
+/// Closes files on threads of their own, each as it is handed over: on NFS,
+/// a close waits until the file's pending writes reach the server.
+#[derive(Default)]
+struct BackgroundFileCloser {
+    closing: Vec<std::thread::JoinHandle<Duration>>,
+}
+
+impl BackgroundFileCloser {
+    fn close(&mut self, file: File) {
+        // A thread that cannot start drops its closure, and the file is
+        // closed here instead.
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("file-closer".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                drop(file);
+                started.elapsed()
+            })
+        {
+            self.closing.push(handle);
+        }
+    }
+
+    /// Waits for every close, and returns how many there were and their
+    /// summed time.
+    fn finish(mut self) -> (usize, Duration) {
+        let count = self.closing.len();
+        let time = self
+            .closing
+            .drain(..)
+            .map(|handle| handle.join().unwrap_or_default())
+            .sum();
+        (count, time)
+    }
+}
+
+impl Drop for BackgroundFileCloser {
+    /// After an error elsewhere, still waits for the closes, so no file is
+    /// open once expansion returns.
+    fn drop(&mut self) {
+        for handle in self.closing.drain(..) {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -7210,70 +7450,153 @@ fn encoded_vertex_path_info_record<const K: usize>(record: &VertexPathInfo<K>) -
     bytes
 }
 
-/// Writes one partition's meta-vertices as vertex path-info records.
+/// Writes one partition's meta-vertices as vertex path-info records, from
+/// the segments contraction collected them in.
 ///
 /// A path's identifier must survive the `u64` field of the stitched
 /// coordinate records downstream. The meta-vertex k-mer itself only fits for
 /// K <= 31, so the wide arms replace it with a dense id: `path_id_base` is
 /// the count of meta-vertices written by preceding partitions, and each
-/// record adds its position, giving every path a unique small integer. Path
-/// ids are only ever compared, sorted, and hashed, never decoded back into a
-/// vertex, so the substitution is invisible downstream.
-fn write_meta_vertex_bucket_parallel<const K: usize>(
+/// record adds its position across the segments, giving every path a unique
+/// small integer. Path ids are only ever compared, sorted, and hashed, never
+/// decoded back into a vertex, so the substitution is invisible downstream.
+fn write_meta_vertex_bucket<const K: usize>(
     dir: &Path,
     bucket_id: usize,
-    records: &[SerialMetaVertex<K>],
+    segments: &[Vec<SerialMetaVertex<K>>],
     path_id_base: u64,
-    pool: &ThreadPool,
 ) -> Result<(), SerialCollationError> {
-    if records.is_empty() {
+    if segments.iter().all(Vec::is_empty) {
         return Ok(());
     }
     let path = vertex_path_info_bucket_path(dir, bucket_id);
-    let file = File::create(&path).map_err(|source| SerialCollationError::Io {
+    let io_error = |source| SerialCollationError::Io {
         path: path.clone(),
         source,
-    })?;
+    };
+    let file = File::create(&path).map_err(io_error)?;
     let record_len = vertex_path_info_record_len::<K>();
-    file.set_len((records.len() * record_len) as u64)
-        .map_err(|source| SerialCollationError::Io {
-            path: path.clone(),
-            source,
-        })?;
-    let records_per_chunk = (1024 * 1024 / record_len).max(1);
-    pool.install(|| {
-        records
-            .par_chunks(records_per_chunk)
-            .enumerate()
-            .try_for_each(|(chunk_id, chunk)| {
-                let mut encoded = Vec::with_capacity(chunk.len() * record_len);
-                for (offset, meta) in chunk.iter().enumerate() {
-                    let path_id = if K <= 31 {
-                        meta.vertex
-                    } else {
-                        let index = chunk_id * records_per_chunk + offset;
-                        Kmer::from_bits(u128::from(path_id_base) + index as u128)
-                    };
-                    let record = VertexPathInfo {
-                        vertex: meta.vertex,
-                        info: PathInfo {
-                            path_id,
-                            rank: meta.weight,
-                            exit_side: meta.entry_side,
-                            is_cycle: meta.is_cycle,
-                        },
-                    };
-                    encoded
-                        .extend_from_slice(&encoded_vertex_path_info_record(&record)[..record_len]);
+    let mut writer = BufWriter::with_capacity(VERTEX_PATH_INFO_WRITE_BUFFER, file);
+    for (index, meta) in segments.iter().flatten().enumerate() {
+        let path_id = if K <= 31 {
+            meta.vertex
+        } else {
+            Kmer::from_bits(u128::from(path_id_base) + index as u128)
+        };
+        let record = VertexPathInfo {
+            vertex: meta.vertex,
+            info: PathInfo {
+                path_id,
+                rank: meta.weight,
+                exit_side: meta.entry_side,
+                is_cycle: meta.is_cycle,
+            },
+        };
+        writer
+            .write_all(&encoded_vertex_path_info_record(&record)[..record_len])
+            .map_err(io_error)?;
+    }
+    writer.flush().map_err(io_error)
+}
+
+/// One partition's meta-vertices for the background writer.
+struct MetaVertexBucketJob<const K: usize> {
+    bucket_id: usize,
+    path_id_base: u64,
+    /// The column's segments, in the order their dense path ids follow.
+    segments: Vec<Vec<SerialMetaVertex<K>>>,
+}
+
+/// Buckets queued for the meta-vertex writer before contraction waits for
+/// it. Room to fall a column behind and catch up, while at most this many
+/// partitions' meta-vertices wait in memory.
+const META_VERTEX_WRITE_QUEUE: usize = 2;
+
+/// Writes the blocked contraction's meta-vertex buckets on a thread of its
+/// own, so the next column does not wait for them.
+///
+/// One thread, because a bucket is one file and buffered writes to one file
+/// serialize on its inode lock anyway. Nothing reads a bucket until
+/// expansion, and contraction joins the thread with `finish` before it
+/// returns.
+struct MetaVertexBucketWriter<const K: usize> {
+    sender: Option<mpsc::SyncSender<MetaVertexBucketJob<K>>>,
+    handle: Option<std::thread::JoinHandle<Result<Duration, SerialCollationError>>>,
+}
+
+impl<const K: usize> MetaVertexBucketWriter<K> {
+    fn spawn(dir: &Path) -> Result<Self, SerialCollationError> {
+        let (sender, receiver) =
+            mpsc::sync_channel::<MetaVertexBucketJob<K>>(META_VERTEX_WRITE_QUEUE);
+        let thread_dir = dir.to_path_buf();
+        let handle = std::thread::Builder::new()
+            .name("meta-vertex-writer".to_owned())
+            .spawn(move || {
+                let mut busy = Duration::ZERO;
+                for job in receiver {
+                    let started = Instant::now();
+                    write_meta_vertex_bucket(
+                        &thread_dir,
+                        job.bucket_id,
+                        &job.segments,
+                        job.path_id_base,
+                    )?;
+                    // Freed here, off the contracting thread.
+                    drop(job);
+                    busy += started.elapsed();
                 }
-                let offset = (chunk_id * records_per_chunk * record_len) as u64;
-                file.write_all_at(&encoded, offset)
-                    .map_err(|source| SerialCollationError::Io {
-                        path: path.clone(),
-                        source,
-                    })
+                Ok(busy)
             })
-    })
+            .map_err(|source| SerialCollationError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle: Some(handle),
+        })
+    }
+
+    /// Queues one bucket, waiting only while the queue is full.
+    fn submit(&mut self, job: MetaVertexBucketJob<K>) -> Result<(), SerialCollationError> {
+        let Some(sender) = self.sender.as_ref() else {
+            return Err(SerialCollationError::WorkerPanic);
+        };
+        if sender.send(job).is_ok() {
+            return Ok(());
+        }
+        // The writer only hangs up after an error: report that error.
+        self.join()?;
+        Err(SerialCollationError::WorkerPanic)
+    }
+
+    /// Waits for every queued bucket to be written, and returns how long the
+    /// writer was busy.
+    fn finish(mut self) -> Result<Duration, SerialCollationError> {
+        self.join()
+    }
+
+    fn join(&mut self) -> Result<Duration, SerialCollationError> {
+        // Hanging up ends the writer's loop once the queue is empty.
+        self.sender = None;
+        let handle = self
+            .handle
+            .take()
+            .ok_or(SerialCollationError::WorkerPanic)?;
+        handle
+            .join()
+            .map_err(|_| SerialCollationError::WorkerPanic)?
+    }
+}
+
+impl<const K: usize> Drop for MetaVertexBucketWriter<K> {
+    /// After an error elsewhere, lets the writer finish what is queued and
+    /// stop, so no bucket is still being written once contraction returns.
+    fn drop(&mut self) {
+        if self.handle.is_some() {
+            let _ = self.join();
+        }
+    }
 }
 
 #[inline(always)]
@@ -7354,6 +7677,8 @@ fn decoded_vertex_path_info_record<const K: usize>(bytes: &[u8]) -> VertexPathIn
     }
 }
 
+/// Opens bucket `bucket_id`'s path-info file in `dir`, if there is one, and
+/// loads it into `map`.
 fn read_vertex_path_info_bucket_into<const K: usize>(
     dir: &Path,
     bucket_id: usize,
@@ -7364,16 +7689,46 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
     insert_elapsed: &mut Duration,
 ) -> Result<(), SerialCollationError> {
     let path = vertex_path_info_bucket_path(dir, bucket_id);
-    if !path.exists() {
-        return Ok(());
-    }
-    let record_len = vertex_path_info_record_len::<K>();
-    let byte_len = fs::metadata(&path)
+    let file = match File::open(&path) {
+        Ok(file) => file,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(source) => return Err(SerialCollationError::Io { path, source }),
+    };
+    let byte_len = file
+        .metadata()
         .map_err(|source| SerialCollationError::Io {
             path: path.clone(),
             source,
         })?
-        .len() as usize;
+        .len();
+    load_vertex_path_info_into::<K>(
+        &file,
+        &path,
+        byte_len,
+        malformed_path,
+        map,
+        pool,
+        read_elapsed,
+        insert_elapsed,
+    )
+}
+
+/// Loads the first `byte_len` bytes of `file`, a path-info file at `path`,
+/// into `map`, its workers each reading whole-record chunks.
+#[allow(clippy::too_many_arguments)]
+fn load_vertex_path_info_into<const K: usize>(
+    file: &File,
+    path: &Path,
+    byte_len: u64,
+    malformed_path: &Path,
+    map: &ExpansionPathInfoTable<K>,
+    pool: &ThreadPool,
+    read_elapsed: &mut Duration,
+    insert_elapsed: &mut Duration,
+) -> Result<(), SerialCollationError> {
+    let record_len = vertex_path_info_record_len::<K>();
+    let byte_len = usize::try_from(byte_len)
+        .map_err(|_| SerialCollationError::MalformedCoordBucket(malformed_path.to_path_buf()))?;
     if !byte_len.is_multiple_of(record_len) {
         return Err(SerialCollationError::MalformedCoordBucket(
             malformed_path.to_path_buf(),
@@ -7383,10 +7738,6 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
         let records_per_chunk = (1024 * 1024 / record_len).max(1);
         let record_count = byte_len / record_len;
         let next_record = AtomicUsize::new(0);
-        let file = File::open(&path).map_err(|source| SerialCollationError::Io {
-            path: path.clone(),
-            source,
-        })?;
         let worker_count = pool.current_num_threads().max(1).min(record_count.max(1));
         let worker_times = pool.install(|| {
             (0..worker_count)
@@ -7415,7 +7766,7 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
                         let started = Instant::now();
                         file.read_exact_at(bytes, (start * record_len) as u64)
                             .map_err(|source| SerialCollationError::Io {
-                                path: path.clone(),
+                                path: path.to_path_buf(),
                                 source,
                             })?;
                         read_time += started.elapsed();
@@ -7435,24 +7786,52 @@ fn read_vertex_path_info_bucket_into<const K: usize>(
         *insert_elapsed += total_insert / worker_count as u32;
         return Ok(());
     }
-    let phase = Instant::now();
-    let bytes = fs::read(&path).map_err(|source| SerialCollationError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    *read_elapsed += phase.elapsed();
+    // Wide records have no fixed in-memory layout to read straight into, but
+    // they are fixed-width on disk, so workers still claim whole-record
+    // chunks and each reads its own: no thread reads the bucket alone first.
     let records_per_chunk = (1024 * 1024 / record_len).max(1);
-    let phase = Instant::now();
-    pool.install(|| {
-        bytes
-            .par_chunks(records_per_chunk * record_len)
-            .for_each(|block| {
-                for chunk in block.chunks_exact(record_len) {
-                    map.insert_encoded(chunk);
+    let record_count = byte_len / record_len;
+    let chunk_count = record_count.div_ceil(records_per_chunk);
+    if chunk_count == 0 {
+        return Ok(());
+    }
+    let next_record = AtomicUsize::new(0);
+    let worker_count = pool.current_num_threads().max(1).min(chunk_count);
+    let worker_times = pool.install(|| {
+        (0..worker_count)
+            .into_par_iter()
+            .map(|_| {
+                let mut bytes = vec![0u8; records_per_chunk * record_len];
+                let mut read_time = Duration::default();
+                let mut insert_time = Duration::default();
+                loop {
+                    let start = next_record.fetch_add(records_per_chunk, Ordering::Relaxed);
+                    if start >= record_count {
+                        break;
+                    }
+                    let count = records_per_chunk.min(record_count - start);
+                    let chunk = &mut bytes[..count * record_len];
+                    let started = Instant::now();
+                    file.read_exact_at(chunk, (start * record_len) as u64)
+                        .map_err(|source| SerialCollationError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+                    read_time += started.elapsed();
+                    let started = Instant::now();
+                    for record in chunk.chunks_exact(record_len) {
+                        map.insert_encoded(record);
+                    }
+                    insert_time += started.elapsed();
                 }
-            });
-    });
-    *insert_elapsed += phase.elapsed();
+                Ok::<_, SerialCollationError>((read_time, insert_time))
+            })
+            .collect::<Result<Vec<_>, SerialCollationError>>()
+    })?;
+    let total_read = worker_times.iter().map(|times| times.0).sum::<Duration>();
+    let total_insert = worker_times.iter().map(|times| times.1).sum::<Duration>();
+    *read_elapsed += total_read / worker_count as u32;
+    *insert_elapsed += total_insert / worker_count as u32;
     Ok(())
 }
 
@@ -7550,6 +7929,8 @@ fn map_external_cpp_path_info_buckets_to_max_unitig_buckets<const K: usize>(
         max_unitig_bucket_count,
         open_writer_limit,
         !colored,
+        coordinate_bucket_writeback(coord_dir, max_unitig_bucket_count, open_writer_limit),
+        mapping_threads,
     );
     let mut phantom_writers =
         SharedMaterializedBatch::new(&shared_writers, max_unitig_bucket_count);
@@ -9032,12 +9413,17 @@ impl MaterializedRecordSink for MaterializedStitchedCoordShardWriters<'_> {
 }
 
 struct SharedMaterializedWriters<'a> {
+    /// Early writeback of the writers' streams. Declared first, so a drop
+    /// stops it before the writers' files close.
+    writeback: Option<Writeback>,
     coord_dir: &'a Path,
     /// Write uncolored shards with the narrow record layout.
     narrow: bool,
     writers: Vec<Mutex<Option<MaterializedStitchedCoordShardWriter>>>,
     retained: Vec<Mutex<Vec<PendingMaterializedBucket>>>,
     open_cache: Mutex<OpenMaterializedWriterCache>,
+    /// Threads that finish the writers.
+    finish_workers: usize,
 }
 
 struct OpenMaterializedWriterCache {
@@ -9169,17 +9555,29 @@ struct PendingMaterializedBucket {
 }
 
 impl<'a> SharedMaterializedWriters<'a> {
-    fn new(coord_dir: &'a Path, bucket_count: usize, open_limit: usize, narrow: bool) -> Self {
+    /// `writeback` is kept only if every writer can stay open: an evicted
+    /// writer's descriptor could be reused while its ranges wait in the queue.
+    fn new(
+        coord_dir: &'a Path,
+        bucket_count: usize,
+        open_limit: usize,
+        narrow: bool,
+        writeback: Option<Writeback>,
+        finish_workers: usize,
+    ) -> Self {
+        let limit = open_limit.clamp(1, bucket_count.max(1));
         Self {
+            writeback: writeback.filter(|_| limit >= bucket_count),
             coord_dir,
             narrow,
             writers: (0..bucket_count).map(|_| Mutex::new(None)).collect(),
             retained: (0..bucket_count).map(|_| Mutex::new(Vec::new())).collect(),
             open_cache: Mutex::new(OpenMaterializedWriterCache {
                 open: 0,
-                limit: open_limit.clamp(1, bucket_count.max(1)),
+                limit,
                 eviction_cursor: 0,
             }),
+            finish_workers: finish_workers.max(1),
         }
     }
 
@@ -9267,21 +9665,60 @@ impl<'a> SharedMaterializedWriters<'a> {
         self.ensure_writer_open(bucket_id, &mut writer)?;
         let writer = writer.as_mut().expect("global writer was just created");
         writer.write_pending_batch(batch)?;
+        if let Some(writeback) = &self.writeback {
+            writer.take_written_ranges(MATERIALIZED_WRITEBACK_RANGE, |range| {
+                writeback.queue(range);
+            });
+        }
         Ok(())
     }
 
     fn finish(self) -> Result<MaterializedStitchedCoordBuckets, SerialCollationError> {
-        let mut manifest = Vec::new();
-        for writer in self.writers {
-            if let Some(writer) = writer
-                .into_inner()
-                .map_err(|_| SerialCollationError::WorkerPanic)?
-            {
-                manifest.push(writer.finish()?);
-            }
+        self.finish_reporting().map(|(buckets, _)| buckets)
+    }
+
+    /// [`Self::finish`], also returning what early writeback did, if it ran.
+    fn finish_reporting(
+        self,
+    ) -> Result<(MaterializedStitchedCoordBuckets, Option<WritebackStats>), SerialCollationError>
+    {
+        let Self {
+            writeback,
+            writers,
+            retained,
+            finish_workers,
+            ..
+        } = self;
+        // The closes below end the descriptors that queued ranges name.
+        let writeback = writeback.map(Writeback::finish);
+        let writers = writers
+            .into_iter()
+            .map(|writer| {
+                writer
+                    .into_inner()
+                    .map_err(|_| SerialCollationError::WorkerPanic)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let buckets = writers.iter().flatten().count();
+        let workers = finish_workers.min(buckets).max(1);
+        let finish_started = Instant::now();
+        let manifest = finish_materialized_shard_writers(writers, workers)?;
+        eprintln!(
+            "cuttlefish: path-info map wrote out and closed its {buckets} coordinate bucket(s) on {workers} thread(s) in {:.3}s",
+            finish_started.elapsed().as_secs_f64()
+        );
+        if let Some(stats) = writeback {
+            eprintln!(
+                "cuttlefish: coordinate-bucket writeback started for {} range(s), {:.1} MB, while mapping; waited {:.3}s to keep within the window; {} range(s), {:.1} MB, left to the closes; {} call(s) refused",
+                stats.started,
+                stats.started_bytes as f64 / 1e6,
+                stats.waited.as_secs_f64(),
+                stats.left,
+                stats.left_bytes as f64 / 1e6,
+                stats.errors
+            );
         }
-        let retained = self
-            .retained
+        let retained = retained
             .into_iter()
             .map(|bucket| {
                 bucket
@@ -9289,13 +9726,84 @@ impl<'a> SharedMaterializedWriters<'a> {
                     .map_err(|_| SerialCollationError::WorkerPanic)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(MaterializedStitchedCoordBuckets { manifest, retained })
+        Ok((
+            MaterializedStitchedCoordBuckets { manifest, retained },
+            writeback,
+        ))
     }
 }
 
 struct MaterializedStitchedCoordBuckets {
     manifest: Vec<MaterializedStitchedCoordBucketEntry>,
     retained: Vec<Vec<PendingMaterializedBucket>>,
+}
+
+/// Starts early writeback for the map's coordinate buckets where it is
+/// chosen, and says so. Not when some writers must be evicted: see
+/// [`SharedMaterializedWriters::new`].
+fn coordinate_bucket_writeback(
+    coord_dir: &Path,
+    buckets: usize,
+    open_writers: usize,
+) -> Option<Writeback> {
+    let reason = writeback::coordinate_choice_for(coord_dir)?;
+    if open_writers < buckets {
+        eprintln!(
+            "cuttlefish: path-info map leaves its coordinate buckets to their closes: only {open_writers} of their {buckets} writers can stay open ({reason})"
+        );
+        return None;
+    }
+    let started = Writeback::start(MATERIALIZED_WRITEBACK_WINDOW)?;
+    eprintln!(
+        "cuttlefish: path-info map starts writing its coordinate buckets back as it writes them, at most {} MiB in flight: {reason}",
+        MATERIALIZED_WRITEBACK_WINDOW >> 20
+    );
+    Some(started)
+}
+
+/// Finishes the writers on `workers` threads: on NFS each close waits for its
+/// file's writes to reach the server. The manifest keeps the writers' order.
+fn finish_materialized_shard_writers(
+    writers: Vec<Option<MaterializedStitchedCoordShardWriter>>,
+    workers: usize,
+) -> Result<Vec<MaterializedStitchedCoordBucketEntry>, SerialCollationError> {
+    let slots = writers.into_iter().map(Mutex::new).collect::<Vec<_>>();
+    let next = AtomicUsize::new(0);
+    let finished = std::thread::scope(|scope| {
+        let handles = (0..workers.max(1))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut finished = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(slot) = slots.get(index) else {
+                            break;
+                        };
+                        let writer = slot
+                            .lock()
+                            .map_err(|_| SerialCollationError::WorkerPanic)?
+                            .take();
+                        if let Some(writer) = writer {
+                            finished.push((index, writer.finish()?));
+                        }
+                    }
+                    Ok::<_, SerialCollationError>(finished)
+                })
+            })
+            .collect::<Vec<_>>();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| SerialCollationError::WorkerPanic)
+                    .and_then(|finished| finished)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    })?;
+    let mut finished = finished.into_iter().flatten().collect::<Vec<_>>();
+    finished.sort_unstable_by_key(|&(index, _)| index);
+    Ok(finished.into_iter().map(|(_, entry)| entry).collect())
 }
 
 struct SharedMaterializedBatch<'a, 'b> {
@@ -9515,10 +10023,10 @@ struct MaterializedStitchedCoordShardWriter {
     label_path: PathBuf,
     color_path: PathBuf,
     /// Records after the raw 32-byte header, lz4-blocked.
-    coord_out: Option<Lz4BlockWriter<File>>,
-    label_out: Option<BufWriter<File>>,
+    coord_out: Option<Lz4BlockWriter<CountedFile>>,
+    label_out: Option<BufWriter<CountedFile>>,
     /// Color runs, lz4-blocked.
-    color_out: Option<Lz4BlockWriter<File>>,
+    color_out: Option<Lz4BlockWriter<CountedFile>>,
     record_buffer: Vec<u8>,
     records: u64,
     /// Bytes of packed labels written so far (`pack_2bit_extend`); record
@@ -9529,6 +10037,87 @@ struct MaterializedStitchedCoordShardWriter {
     /// Drop the unused color fields from each record on disk.
     narrow: bool,
     narrow_buffer: Vec<u8>,
+}
+
+/// A file that a materialized shard writer fills front to back. It counts the
+/// bytes handed to it, so the writer can name each stretch it has written for
+/// early writeback.
+struct CountedFile {
+    file: File,
+    /// Offset just past the last byte written.
+    written: u64,
+    /// Offset up to which stretches were handed on.
+    handed_on: u64,
+}
+
+impl CountedFile {
+    /// A file whose next byte goes at `offset`.
+    fn at(file: File, offset: u64) -> Self {
+        Self {
+            file,
+            written: offset,
+            handed_on: offset,
+        }
+    }
+
+    /// The stretch written since the last one taken, once it is at least
+    /// `min_len` bytes long.
+    fn take_written(&mut self, min_len: u64) -> Option<WrittenRange> {
+        let len = self.written - self.handed_on;
+        if len == 0 || len < min_len {
+            return None;
+        }
+        let range = WrittenRange {
+            fd: self.file.as_raw_fd(),
+            offset: self.handed_on,
+            len,
+        };
+        self.handed_on = self.written;
+        Some(range)
+    }
+}
+
+impl Write for CountedFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn write_vectored(&mut self, bytes: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+        let written = self.file.write_vectored(bytes)?;
+        self.written += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+/// Opens a shard stream to write after what it holds, creating it if asked.
+/// Not to append: `finish` writes the coordinate header's counts in place,
+/// and Linux ignores a positioned write's offset in a file opened to append.
+fn open_shard_stream_at_end(
+    path: &Path,
+    create: bool,
+) -> Result<CountedFile, SerialCollationError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+        .map_err(|source| SerialCollationError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let end = file
+        .seek(SeekFrom::End(0))
+        .map_err(|source| SerialCollationError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    Ok(CountedFile::at(file, end))
 }
 
 #[inline]
@@ -9583,8 +10172,10 @@ impl MaterializedStitchedCoordShardWriter {
                 path: coord_path.clone(),
                 source,
             })?;
-        let coord_out =
-            Lz4BlockWriter::with_block_bytes(coord_file, materialized_shard_block_bytes());
+        let coord_out = Lz4BlockWriter::with_block_bytes(
+            CountedFile::at(coord_file, STITCH_COORD_HEADER_LEN),
+            materialized_shard_block_bytes(),
+        );
         Ok(Self {
             bucket_id,
             coord_path,
@@ -9593,7 +10184,7 @@ impl MaterializedStitchedCoordShardWriter {
             coord_out: Some(coord_out),
             label_out: Some(BufWriter::with_capacity(
                 materialized_shard_stream_buffer(),
-                label_file,
+                CountedFile::at(label_file, 0),
             )),
             color_out: None,
             record_buffer: Vec::with_capacity(materialized_shard_stream_buffer()),
@@ -9612,45 +10203,49 @@ impl MaterializedStitchedCoordShardWriter {
 
     fn ensure_open(&mut self) -> Result<(), SerialCollationError> {
         if self.coord_out.is_none() {
-            let coord_file = OpenOptions::new()
-                .append(true)
-                .open(&self.coord_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.coord_path.clone(),
-                    source,
-                })?;
             self.coord_out = Some(Lz4BlockWriter::with_block_bytes(
-                coord_file,
+                open_shard_stream_at_end(&self.coord_path, false)?,
                 materialized_shard_block_bytes(),
             ));
         }
         if self.label_out.is_none() {
-            let label_file = OpenOptions::new()
-                .append(true)
-                .open(&self.label_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.label_path.clone(),
-                    source,
-                })?;
             self.label_out = Some(BufWriter::with_capacity(
                 materialized_shard_stream_buffer(),
-                label_file,
+                open_shard_stream_at_end(&self.label_path, false)?,
             ));
         }
         if self.color_runs != 0 && self.color_out.is_none() {
-            let color_file = OpenOptions::new()
-                .append(true)
-                .open(&self.color_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.color_path.clone(),
-                    source,
-                })?;
-            self.color_out = Some(Lz4BlockWriter::with_block_bytes(
-                color_file,
-                materialized_shard_block_bytes(),
-            ));
+            self.open_color_stream(false)?;
         }
         Ok(())
+    }
+
+    fn open_color_stream(&mut self, create: bool) -> Result<(), SerialCollationError> {
+        self.color_out = Some(Lz4BlockWriter::with_block_bytes(
+            open_shard_stream_at_end(&self.color_path, create)?,
+            materialized_shard_block_bytes(),
+        ));
+        Ok(())
+    }
+
+    /// Hands `queue` each open stream's stretch written since the last call,
+    /// once it is at least `min_len` bytes long.
+    fn take_written_ranges(&mut self, min_len: u64, mut queue: impl FnMut(WrittenRange)) {
+        let coord = self
+            .coord_out
+            .as_mut()
+            .and_then(|out| out.get_mut().take_written(min_len));
+        let label = self
+            .label_out
+            .as_mut()
+            .and_then(|out| out.get_mut().take_written(min_len));
+        let color = self
+            .color_out
+            .as_mut()
+            .and_then(|out| out.get_mut().take_written(min_len));
+        for range in [coord, label, color].into_iter().flatten() {
+            queue(range);
+        }
     }
 
     fn write_record(
@@ -9716,18 +10311,7 @@ impl MaterializedStitchedCoordShardWriter {
         let count = u32::try_from(colors.len())
             .map_err(|_| SerialCollationError::MalformedCoordBucket(self.color_path.clone()))?;
         if self.color_out.is_none() {
-            let file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&self.color_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.color_path.clone(),
-                    source,
-                })?;
-            self.color_out = Some(Lz4BlockWriter::with_block_bytes(
-                file,
-                materialized_shard_block_bytes(),
-            ));
+            self.open_color_stream(true)?;
         }
         let color_out = self
             .color_out
@@ -9799,18 +10383,7 @@ impl MaterializedStitchedCoordShardWriter {
             })?;
         if !batch.colors.is_empty() {
             if self.color_out.is_none() {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&self.color_path)
-                    .map_err(|source| SerialCollationError::Io {
-                        path: self.color_path.clone(),
-                        source,
-                    })?;
-                self.color_out = Some(Lz4BlockWriter::with_block_bytes(
-                    file,
-                    materialized_shard_block_bytes(),
-                ));
+                self.open_color_stream(true)?;
             }
             let color_out = self
                 .color_out
@@ -9887,31 +10460,26 @@ impl MaterializedStitchedCoordShardWriter {
     }
 
     fn finish(mut self) -> Result<MaterializedStitchedCoordBucketEntry, SerialCollationError> {
-        self.flush_and_close()?;
-        let mut coord_out = BufWriter::with_capacity(
-            MATERIALIZED_STITCH_COORD_SHARD_WRITE_BUFFER,
-            OpenOptions::new()
+        self.flush_record_buffer()?;
+        let mut counts = [0u8; 16];
+        counts[..8].copy_from_slice(&self.records.to_le_bytes());
+        counts[8..].copy_from_slice(&self.label_bytes.to_le_bytes());
+        // The header's counts go in through the open handle, so the file is
+        // closed once. A writer evicted earlier opens it again for them.
+        let counted = match self.coord_out.take() {
+            Some(mut coord_out) => coord_out
+                .flush()
+                .and_then(|()| coord_out.get_ref().file.write_all_at(&counts, 16)),
+            None => OpenOptions::new()
                 .write(true)
                 .open(&self.coord_path)
-                .map_err(|source| SerialCollationError::Io {
-                    path: self.coord_path.clone(),
-                    source,
-                })?,
-        );
-        coord_out
-            .seek(SeekFrom::Start(16))
-            .map_err(|source| SerialCollationError::Io {
-                path: self.coord_path.clone(),
-                source,
-            })?;
-        coord_out
-            .write_all(&self.records.to_le_bytes())
-            .and_then(|_| coord_out.write_all(&self.label_bytes.to_le_bytes()))
-            .and_then(|_| coord_out.flush())
-            .map_err(|source| SerialCollationError::Io {
-                path: self.coord_path.clone(),
-                source,
-            })?;
+                .and_then(|file| file.write_all_at(&counts, 16)),
+        };
+        counted.map_err(|source| SerialCollationError::Io {
+            path: self.coord_path.clone(),
+            source,
+        })?;
+        self.flush_and_close()?;
         Ok(MaterializedStitchedCoordBucketEntry {
             bucket_id: self.bucket_id,
             records: self.records,
@@ -9977,6 +10545,9 @@ impl Drop for SlotOccupancy<'_> {
 }
 
 struct ConcurrentStitchedCoordWriters<'a> {
+    /// Starts the writeback of what the writers write, if asked to. Declared
+    /// before `writers`, so a drop stops its thread before the files close.
+    writeback: Option<Writeback>,
     coord_dir: &'a Path,
     writers: Vec<Mutex<Option<StitchedCoordShardWriter>>>,
     worker_buffers: Vec<UnsafeCell<Vec<Option<Vec<StitchedCoordRecord>>>>>,
@@ -9996,8 +10567,14 @@ struct ConcurrentStitchedCoordWriters<'a> {
 unsafe impl Sync for ConcurrentStitchedCoordWriters<'_> {}
 
 impl<'a> ConcurrentStitchedCoordWriters<'a> {
-    fn new(coord_dir: &'a Path, bucket_count: usize, workers: usize) -> Self {
+    fn new(
+        coord_dir: &'a Path,
+        bucket_count: usize,
+        workers: usize,
+        writeback: Option<Writeback>,
+    ) -> Self {
         Self {
+            writeback,
             coord_dir,
             writers: (0..bucket_count).map(|_| Mutex::new(None)).collect(),
             worker_buffers: (0..workers.max(1) + 1)
@@ -10031,8 +10608,17 @@ impl<'a> ConcurrentStitchedCoordWriters<'a> {
             )?);
         }
         let writer = writer.as_mut().expect("bucket writer was just created");
+        let written_before = writer.written;
         for &record in records {
             writer.write_record(record)?;
+        }
+        // Only once a record buffer has gone to the file: the first range
+        // then carries the header with it.
+        if let Some(writeback) = &self.writeback
+            && writer.written != written_before
+            && let Some(range) = writer.take_written_range()?
+        {
+            writeback.queue(range);
         }
         Ok(())
     }
@@ -10071,10 +10657,14 @@ impl<'a> ConcurrentStitchedCoordWriters<'a> {
         Ok(())
     }
 
+    /// Writes what the workers still hold and closes every file. Stops the
+    /// writeback thread first, since the closes end its descriptors, and
+    /// returns what it did.
     fn finish(
         self,
         pool: &ThreadPool,
-    ) -> Result<Vec<StitchedCoordBucketEntry>, SerialCollationError> {
+    ) -> Result<(Vec<StitchedCoordBucketEntry>, Option<WritebackStats>), SerialCollationError> {
+        let writeback = self.writeback.map(Writeback::finish);
         let bucket_count = self.writers.len();
         let mut pending_by_bucket = (0..bucket_count)
             .map(|_| Vec::<Vec<StitchedCoordRecord>>::new())
@@ -10120,7 +10710,7 @@ impl<'a> ConcurrentStitchedCoordWriters<'a> {
                 })
                 .collect::<Result<Vec<_>, SerialCollationError>>()
         })?;
-        Ok(entries.into_iter().flatten().collect())
+        Ok((entries.into_iter().flatten().collect(), writeback))
     }
 }
 
@@ -10174,6 +10764,10 @@ struct StitchedCoordShardWriter {
     out: BufWriter<File>,
     record_buffer: Vec<u8>,
     records: u64,
+    /// Bytes handed to `out`: the header, then each flushed record buffer.
+    written: u64,
+    /// Bytes [`Self::take_written_range`] has already handed on.
+    handed_on: u64,
 }
 
 impl StitchedCoordShardWriter {
@@ -10214,7 +10808,32 @@ impl StitchedCoordShardWriter {
             out,
             record_buffer: Vec::with_capacity(STITCH_COORD_RECORD_WRITE_BUFFER),
             records: 0,
+            written: STITCH_COORD_HEADER_LEN,
+            handed_on: 0,
         })
+    }
+
+    /// The bytes written since the last call, once they have reached the
+    /// file, for [`Writeback`]; `None` if there are none.
+    fn take_written_range(&mut self) -> Result<Option<WrittenRange>, SerialCollationError> {
+        if self.written == self.handed_on {
+            return Ok(None);
+        }
+        // A full record buffer passes straight through `out`, but the header
+        // can still be waiting in its buffer.
+        self.out
+            .flush()
+            .map_err(|source| SerialCollationError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        let range = WrittenRange {
+            fd: self.out.get_ref().as_raw_fd(),
+            offset: self.handed_on,
+            len: self.written - self.handed_on,
+        };
+        self.handed_on = self.written;
+        Ok(Some(range))
     }
 
     fn write_record(&mut self, record: StitchedCoordRecord) -> Result<(), SerialCollationError> {
@@ -10240,6 +10859,7 @@ impl StitchedCoordShardWriter {
                 path: self.path.clone(),
                 source,
             })?;
+        self.written += self.record_buffer.len() as u64;
         self.record_buffer.clear();
         Ok(())
     }
@@ -12055,13 +12675,23 @@ struct PathInfoSlot<const K: usize> {
 // The `tag` atomic is the publication protocol: a writer claims a slot by
 // CAS on the tag, fully initializes `key` and `value`, then releases the
 // final tag; readers acquire the tag before touching either cell and never
-// read a slot whose tag still marks it in-progress. `MaybeUninit` is never
-// observed uninitialized outside that window.
+// read a slot whose tag still marks it in-progress. A tag from an earlier
+// generation marks the slot free, so `MaybeUninit` is never observed
+// uninitialized outside that window.
 unsafe impl<const K: usize> Sync for PathInfoSlot<K> {}
 
+/// The K > 31 expansion table.
+///
+/// A tag's top 16 bits are the generation it was written in, and only tags
+/// of the current generation are live: clearing the table between
+/// partitions bumps the generation instead of storing to every slot, as
+/// the compact table's epochs do. The table is sized for the largest
+/// partition, at half load at most.
 struct ConcurrentPathInfoTable<const K: usize> {
     slots: Vec<PathInfoSlot<K>>,
     mask: usize,
+    /// The live generation, in `1..=MAX_GENERATION`.
+    generation: AtomicU64,
 }
 
 struct CompactPathInfoSlot {
@@ -12380,49 +13010,71 @@ impl<const K: usize> ExpansionPathInfoTable<K> {
 }
 
 impl<const K: usize> ConcurrentPathInfoTable<K> {
-    const EMPTY: u64 = 0;
+    /// A tag's low bits: 1 while the slot is being written, otherwise the
+    /// key's fingerprint, at least 2. A never-written slot's tag is 0, of
+    /// generation 0, which is never live.
+    const STATE_BITS: u32 = 48;
     const BUSY: u64 = 1;
+    const MAX_GENERATION: u64 = (1 << (64 - Self::STATE_BITS)) - 1;
 
     fn with_max_entries(max_entries: usize) -> Self {
         let capacity = max_entries.saturating_mul(2).next_power_of_two().max(8);
         Self {
             slots: (0..capacity)
                 .map(|_| PathInfoSlot {
-                    tag: AtomicU64::new(Self::EMPTY),
+                    tag: AtomicU64::new(0),
                     key: UnsafeCell::new(MaybeUninit::uninit()),
                     value: UnsafeCell::new(MaybeUninit::uninit()),
                 })
                 .collect(),
             mask: capacity - 1,
+            generation: AtomicU64::new(1),
         }
     }
 
+    /// The published tag of `vertex` in `generation`. The fingerprint takes
+    /// the hash's high bits; its low bits pick the slot.
     #[inline]
-    fn tag(vertex: Kmer<K>) -> u64 {
-        vertex.hash64(0).wrapping_add(2).max(2)
+    fn tag(generation: u64, vertex: Kmer<K>) -> u64 {
+        (generation << Self::STATE_BITS) | (vertex.hash64(0) >> (64 - Self::STATE_BITS)).max(2)
     }
 
+    #[inline]
+    fn busy(generation: u64) -> u64 {
+        (generation << Self::STATE_BITS) | Self::BUSY
+    }
+
+    /// Whether `tag` holds a live entry, or a write of one, in `generation`.
+    #[inline]
+    fn is_live(tag: u64, generation: u64) -> bool {
+        tag >> Self::STATE_BITS == generation
+    }
+
+    /// Empties the table by starting a new generation; every slot is
+    /// rewritten only once the generations run out.
     fn clear(&self) {
-        self.slots
-            .par_iter()
-            .for_each(|slot| slot.tag.store(Self::EMPTY, Ordering::Relaxed));
+        let mut next = self.generation.load(Ordering::Relaxed) + 1;
+        if next > Self::MAX_GENERATION {
+            self.slots
+                .par_iter()
+                .for_each(|slot| slot.tag.store(0, Ordering::Relaxed));
+            next = 1;
+        }
+        self.generation.store(next, Ordering::Relaxed);
     }
 
     fn insert(&self, vertex: Kmer<K>, value: PathInfo<K>) -> bool {
-        let tag = Self::tag(vertex);
+        let generation = self.generation.load(Ordering::Relaxed);
+        let tag = Self::tag(generation, vertex);
+        let busy = Self::busy(generation);
         let mut idx = vertex.hash64(0) as usize & self.mask;
         loop {
             let slot = &self.slots[idx];
             let observed = slot.tag.load(Ordering::Acquire);
-            if observed == Self::EMPTY {
+            if !Self::is_live(observed, generation) {
                 if slot
                     .tag
-                    .compare_exchange(
-                        Self::EMPTY,
-                        Self::BUSY,
-                        Ordering::Acquire,
-                        Ordering::Relaxed,
-                    )
+                    .compare_exchange(observed, busy, Ordering::Acquire, Ordering::Relaxed)
                     .is_ok()
                 {
                     unsafe {
@@ -12439,7 +13091,7 @@ impl<const K: usize> ConcurrentPathInfoTable<K> {
                 // re-examining the slot on a failed exchange.
                 continue;
             }
-            if observed == Self::BUSY {
+            if observed == busy {
                 std::hint::spin_loop();
                 continue;
             }
@@ -12451,15 +13103,17 @@ impl<const K: usize> ConcurrentPathInfoTable<K> {
     }
 
     fn get(&self, vertex: Kmer<K>) -> Option<PathInfo<K>> {
-        let tag = Self::tag(vertex);
+        let generation = self.generation.load(Ordering::Relaxed);
+        let tag = Self::tag(generation, vertex);
+        let busy = Self::busy(generation);
         let mut idx = vertex.hash64(0) as usize & self.mask;
         loop {
             let slot = &self.slots[idx];
             let observed = slot.tag.load(Ordering::Acquire);
-            if observed == Self::EMPTY {
+            if !Self::is_live(observed, generation) {
                 return None;
             }
-            if observed == Self::BUSY {
+            if observed == busy {
                 std::hint::spin_loop();
                 continue;
             }
@@ -12567,16 +13221,26 @@ impl<const K: usize> AtomicPartitionTable<K> {
         }
     }
 
-    fn clear(&self, threads: usize, pool: &ThreadPool) {
-        let workers = threads.max(1).min(self.slots.len());
-        let chunk = self.slots.len().div_ceil(workers);
-        pool.install(|| {
-            self.slots.par_chunks(chunk).for_each(|slots| {
-                for slot in slots {
-                    slot.key.store(Self::EMPTY, Ordering::Relaxed);
-                }
-            })
-        });
+    /// Reads the entry in slot `idx`, which this column claimed, and empties
+    /// the slot.
+    fn take_slot(&self, idx: usize) -> (Kmer<K>, PartitionOtherEnd<K>) {
+        let slot = &self.slots[idx];
+        let key = slot.key.load(Ordering::Relaxed);
+        debug_assert!(
+            key & Self::LOCKED == 0,
+            "claimed slot {idx} is not published"
+        );
+        let value = unsafe { (*slot.value.get()).assume_init() }.unpack::<K>();
+        slot.key.store(Self::EMPTY, Ordering::Relaxed);
+        (Kmer::from_bits(key as u128), value)
+    }
+
+    #[cfg(test)]
+    fn live_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.key.load(Ordering::Relaxed) != Self::EMPTY)
+            .count()
     }
 
     fn absorb_prepared(
@@ -12585,8 +13249,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
         incoming: PartitionOtherEnd<K>,
         partition: usize,
         vertex_partitions: usize,
-        edges: &mut Vec<PreparedBlockedEdge>,
-        meta_vertices: &mut Vec<SerialMetaVertex<K>>,
+        out: &mut PartitionAbsorbOutput<K>,
     ) {
         let key = vertex.as_u128() as u64;
         debug_assert!(K <= 31 && key != Self::EMPTY);
@@ -12610,7 +13273,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
                 }
                 let existing = unsafe { (*slot.value.get()).assume_init() }.unpack::<K>();
                 if existing.endpoint.is_phi() && incoming.endpoint.is_phi() {
-                    meta_vertices.push(two_weight_meta_vertex(
+                    out.meta_vertices.push(two_weight_meta_vertex(
                         vertex,
                         partition,
                         incoming.side_at_current,
@@ -12619,7 +13282,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
                         false,
                     ));
                 } else if !existing.in_same_part {
-                    edges.push(prepare_existing_blocked_edge(
+                    out.edges.push(prepare_existing_blocked_edge(
                         join_other_ends(
                             incoming.endpoint,
                             existing.endpoint,
@@ -12653,6 +13316,7 @@ impl<const K: usize> AtomicPartitionTable<K> {
                 }
                 unsafe { (*slot.value.get()).write(CompactPartitionOtherEnd::pack(incoming)) };
                 slot.key.store(key, Ordering::Release);
+                out.claimed.push(idx);
                 return;
             }
             if observed & Self::LOCKED != 0 {
@@ -12751,16 +13415,30 @@ impl<const K: usize> WidePartitionTable<K> {
         }
     }
 
-    fn clear(&self, threads: usize, pool: &ThreadPool) {
-        let workers = threads.max(1).min(self.slots.len());
-        let chunk = self.slots.len().div_ceil(workers);
-        pool.install(|| {
-            self.slots.par_chunks(chunk).for_each(|slots| {
-                for slot in slots {
-                    slot.tag.store(Self::EMPTY, Ordering::Relaxed);
-                }
-            })
-        });
+    /// Reads the entry in slot `idx`, which this column claimed, and empties
+    /// the slot.
+    fn take_slot(&self, idx: usize) -> (Kmer<K>, PartitionOtherEnd<K>) {
+        let slot = &self.slots[idx];
+        debug_assert!(
+            slot.tag.load(Ordering::Relaxed) > Self::LOCKED,
+            "claimed slot {idx} is not published"
+        );
+        let entry = unsafe {
+            (
+                (*slot.key.get()).assume_init(),
+                (*slot.value.get()).assume_init(),
+            )
+        };
+        slot.tag.store(Self::EMPTY, Ordering::Relaxed);
+        entry
+    }
+
+    #[cfg(test)]
+    fn live_slots(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.tag.load(Ordering::Relaxed) != Self::EMPTY)
+            .count()
     }
 
     fn absorb_prepared(
@@ -12769,8 +13447,7 @@ impl<const K: usize> WidePartitionTable<K> {
         incoming: PartitionOtherEnd<K>,
         partition: usize,
         vertex_partitions: usize,
-        edges: &mut Vec<PreparedBlockedEdge>,
-        meta_vertices: &mut Vec<SerialMetaVertex<K>>,
+        out: &mut PartitionAbsorbOutput<K>,
     ) {
         let tag = Self::tag(vertex);
         let mut idx = self.index(vertex);
@@ -12800,6 +13477,7 @@ impl<const K: usize> WidePartitionTable<K> {
                     (*slot.value.get()).write(incoming);
                 }
                 slot.tag.store(tag, Ordering::Release);
+                out.claimed.push(idx);
                 return;
             }
             if observed != tag || unsafe { (*slot.key.get()).assume_init() } != vertex {
@@ -12816,7 +13494,7 @@ impl<const K: usize> WidePartitionTable<K> {
             }
             let existing = unsafe { (*slot.value.get()).assume_init() };
             if existing.endpoint.is_phi() && incoming.endpoint.is_phi() {
-                meta_vertices.push(two_weight_meta_vertex(
+                out.meta_vertices.push(two_weight_meta_vertex(
                     vertex,
                     partition,
                     incoming.side_at_current,
@@ -12825,7 +13503,7 @@ impl<const K: usize> WidePartitionTable<K> {
                     false,
                 ));
             } else if !existing.in_same_part {
-                edges.push(prepare_existing_blocked_edge(
+                out.edges.push(prepare_existing_blocked_edge(
                     join_other_ends(
                         incoming.endpoint,
                         existing.endpoint,
@@ -12913,10 +13591,12 @@ impl<const K: usize> PartitionTable<K> {
         }
     }
 
-    fn clear(&self, threads: usize, pool: &ThreadPool) {
+    /// Slots holding an entry; zero between columns.
+    #[cfg(test)]
+    fn live_slots(&self) -> usize {
         match self {
-            Self::Compact(table) => table.clear(threads, pool),
-            Self::Wide(table) => table.clear(threads, pool),
+            Self::Compact(table) => table.live_slots(),
+            Self::Wide(table) => table.live_slots(),
         }
     }
 
@@ -12927,26 +13607,15 @@ impl<const K: usize> PartitionTable<K> {
         incoming: PartitionOtherEnd<K>,
         partition: usize,
         vertex_partitions: usize,
-        edges: &mut Vec<PreparedBlockedEdge>,
-        meta_vertices: &mut Vec<SerialMetaVertex<K>>,
+        out: &mut PartitionAbsorbOutput<K>,
     ) {
         match self {
-            Self::Compact(table) => table.absorb_prepared(
-                vertex,
-                incoming,
-                partition,
-                vertex_partitions,
-                edges,
-                meta_vertices,
-            ),
-            Self::Wide(table) => table.absorb_prepared(
-                vertex,
-                incoming,
-                partition,
-                vertex_partitions,
-                edges,
-                meta_vertices,
-            ),
+            Self::Compact(table) => {
+                table.absorb_prepared(vertex, incoming, partition, vertex_partitions, out)
+            }
+            Self::Wide(table) => {
+                table.absorb_prepared(vertex, incoming, partition, vertex_partitions, out)
+            }
         }
     }
 
@@ -12966,49 +13635,30 @@ impl<const K: usize> PartitionTable<K> {
         }
     }
 
-    /// Runs `f` over every live entry, in parallel chunks of the slot array.
+    /// Runs `f` over every live entry and leaves the table empty.
+    ///
+    /// The scan's claimed slots are exactly the live ones, and each was
+    /// claimed once this column, so the lists are disjoint and a slot can be
+    /// emptied as soon as it is read. That replaces a sweep of the whole slot
+    /// array and a full clear before the next column, both sized by the
+    /// largest column rather than this one.
     ///
     /// The unprocessed-entry sweep is the one place that reads the table as
     /// storage rather than by key, so it is expressed here once instead of
     /// being written against either slot layout.
-    fn map_live_chunks<T, F>(&self, threads: usize, pool: &ThreadPool, f: F) -> Vec<T>
+    fn drain_claimed<T, F>(&self, claimed: &[Vec<usize>], pool: &ThreadPool, f: F) -> Vec<T>
     where
         F: Fn(&mut dyn Iterator<Item = (Kmer<K>, PartitionOtherEnd<K>)>) -> T + Sync + Send,
         T: Send,
     {
-        let chunk = self.slot_count().div_ceil(threads.max(1)).max(1);
         pool.install(|| match self {
-            Self::Compact(table) => table
-                .slots
-                .par_chunks(chunk)
-                .map(|slots| {
-                    f(&mut slots.iter().filter_map(|slot| {
-                        let key = slot.key.load(Ordering::Relaxed);
-                        (key != AtomicPartitionTable::<K>::EMPTY).then(|| {
-                            (
-                                Kmer::from_bits(key as u128),
-                                unsafe { (*slot.value.get()).assume_init() }.unpack::<K>(),
-                            )
-                        })
-                    }))
-                })
+            Self::Compact(table) => claimed
+                .par_iter()
+                .map(|slots| f(&mut slots.iter().map(|&idx| table.take_slot(idx))))
                 .collect::<Vec<_>>(),
-            Self::Wide(table) => table
-                .slots
-                .par_chunks(chunk)
-                .map(|slots| {
-                    f(&mut slots.iter().filter_map(|slot| {
-                        if slot.tag.load(Ordering::Relaxed) == WidePartitionTable::<K>::EMPTY {
-                            return None;
-                        }
-                        Some(unsafe {
-                            (
-                                (*slot.key.get()).assume_init(),
-                                (*slot.value.get()).assume_init(),
-                            )
-                        })
-                    }))
-                })
+            Self::Wide(table) => claimed
+                .par_iter()
+                .map(|slots| f(&mut slots.iter().map(|&idx| table.take_slot(idx))))
                 .collect::<Vec<_>>(),
         })
     }
@@ -15341,6 +15991,219 @@ mod materialized_record_tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    /// A record's label: `len` bases drawn from its path id.
+    fn coordinate_bucket_label(path_id: u64, len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|base| b"ACGT"[((path_id >> (base % 61)) as usize + base) % 4])
+            .collect()
+    }
+
+    /// Writes `records_per_task` records into every one of `buckets`
+    /// coordinate buckets from each of four tasks, finishes the writers and
+    /// checks that every bucket loads exactly its records and labels, from
+    /// its files and retained tails. Returns the writeback's counts and the
+    /// bytes in the buckets' files.
+    fn check_shared_coordinate_buckets(
+        name: &str,
+        buckets: usize,
+        open_limit: usize,
+        finish_workers: usize,
+        records_per_task: u64,
+        label_len: usize,
+        writeback: Option<Writeback>,
+    ) -> (Option<WritebackStats>, u64) {
+        const TASKS: u64 = 4;
+        let directory = std::env::temp_dir().join(format!(
+            "cf3-coordinate-buckets-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let shared = SharedMaterializedWriters::new(
+            &directory,
+            buckets,
+            open_limit,
+            true,
+            writeback,
+            finish_workers,
+        );
+        let path_id = |task: u64, index: u64, bucket: usize| {
+            ((task * records_per_task + index) * buckets as u64 + bucket as u64) * 2 + 1
+        };
+        std::thread::scope(|scope| {
+            for task in 0..TASKS {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let mut batch = SharedMaterializedBatch::new(shared, buckets);
+                    for index in 0..records_per_task {
+                        for bucket in 0..buckets {
+                            let path_id = path_id(task, index, bucket);
+                            let record = StitchedCoordRecord {
+                                path_id,
+                                rank: index,
+                                unitig_index: 0,
+                                reverse: index % 3 == 0,
+                                is_cycle: false,
+                            };
+                            let label =
+                                coordinate_bucket_label(path_id, label_len + index as usize % 7);
+                            batch
+                                .write_materialized_record(bucket, &record, &label)
+                                .unwrap();
+                        }
+                    }
+                    batch.finish().unwrap();
+                });
+            }
+        });
+        let (materialized, stats) = shared.finish_reporting().unwrap();
+        // Before loading, which removes the files it has read.
+        let file_bytes = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum();
+
+        assert!(
+            materialized
+                .manifest
+                .windows(2)
+                .all(|pair| pair[0].bucket_id < pair[1].bucket_id),
+            "the manifest keeps the buckets' order"
+        );
+        for bucket in 0..buckets {
+            let group = materialized
+                .manifest
+                .iter()
+                .filter(|entry| entry.bucket_id == bucket)
+                .cloned()
+                .collect::<Vec<_>>();
+            let loaded = load_materialized_stitched_coord_bucket_file_group_with_tails(
+                &group,
+                &materialized.retained[bucket],
+            )
+            .unwrap();
+            let mut found = loaded
+                .records
+                .iter()
+                .map(|record| {
+                    let mut label = Vec::new();
+                    crate::dna::unpack_2bit_extend(
+                        &mut label,
+                        &loaded.labels[record.label_offset() as usize..],
+                        record.label_len as usize,
+                    );
+                    (record.path_id, record.rank(), record.reverse(), label)
+                })
+                .collect::<Vec<_>>();
+            found.sort_unstable();
+            let mut expected = (0..TASKS)
+                .flat_map(|task| (0..records_per_task).map(move |index| (task, index)))
+                .map(|(task, index)| {
+                    let path_id = path_id(task, index, bucket);
+                    let label = coordinate_bucket_label(path_id, label_len + index as usize % 7);
+                    (path_id, index as u32, index % 3 == 0, label)
+                })
+                .collect::<Vec<_>>();
+            expected.sort_unstable();
+            assert_eq!(found.len(), expected.len(), "bucket {bucket}");
+            assert!(found == expected, "bucket {bucket} loads what was written");
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+        (stats, file_bytes)
+    }
+
+    #[test]
+    fn counted_file_hands_on_contiguous_stretches() {
+        let path = std::env::temp_dir().join(format!(
+            "cf3-counted-file-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut counted = CountedFile::at(File::create(&path).unwrap(), STITCH_COORD_HEADER_LEN);
+        assert_eq!(counted.take_written(0), None);
+        counted.write_all(&[1; 100]).unwrap();
+        assert_eq!(counted.take_written(101), None, "short of the minimum");
+        let first = counted.take_written(100).unwrap();
+        assert_eq!((first.offset, first.len), (STITCH_COORD_HEADER_LEN, 100));
+        assert_eq!(first.fd, counted.file.as_raw_fd());
+        let pair = [
+            std::io::IoSlice::new(&[2; 10]),
+            std::io::IoSlice::new(&[3; 20]),
+        ];
+        assert_eq!(counted.write_vectored(&pair).unwrap(), 30);
+        let second = counted.take_written(1).unwrap();
+        assert_eq!(
+            (second.offset, second.len),
+            (STITCH_COORD_HEADER_LEN + 100, 30)
+        );
+        assert_eq!(counted.take_written(0), None, "nothing new");
+        drop(counted);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shared_coordinate_buckets_finish_in_parallel() {
+        // Every writer open, finished on four threads and on one; and three
+        // writers open for sixteen buckets, so writers are evicted and
+        // reopened, and some finish without an open coordinate file.
+        for (name, open_limit, finish_workers) in
+            [("open", 16, 4), ("serial", 16, 1), ("evicting", 3, 4)]
+        {
+            let (stats, _) = check_shared_coordinate_buckets(
+                name,
+                16,
+                open_limit,
+                finish_workers,
+                400,
+                40,
+                None,
+            );
+            assert_eq!(stats, None);
+        }
+    }
+
+    #[test]
+    fn coordinate_buckets_survive_early_writeback() {
+        // Labels of about 1,000 bases fill about 5 MB per bucket, so each
+        // bucket's label stream hands on several whole ranges.
+        let (stats, file_bytes) = check_shared_coordinate_buckets(
+            "writeback",
+            2,
+            2,
+            2,
+            5_000,
+            1_000,
+            Writeback::start(1 << 20),
+        );
+        let stats = stats.expect("the writeback ran");
+        assert_eq!(stats.errors, 0);
+        assert!(stats.started + stats.left >= 2 * 4, "{stats:?}");
+        // Each of the four streams, two per bucket, keeps back at most a
+        // range short of a mebibyte and its stream buffer, and the
+        // coordinate file its header.
+        let handed_on = stats.started_bytes + stats.left_bytes;
+        let kept_back = 4
+            * (MATERIALIZED_WRITEBACK_RANGE + MATERIALIZED_SHARD_STREAM_BUFFER as u64)
+            + 2 * STITCH_COORD_HEADER_LEN;
+        assert!(handed_on <= file_bytes, "{stats:?}, {file_bytes} bytes");
+        assert!(
+            handed_on + kept_back >= file_bytes,
+            "{stats:?}, {file_bytes} bytes"
+        );
+
+        // With writers evicted, the writeback is dropped rather than queued.
+        let (stats, _) = check_shared_coordinate_buckets(
+            "writeback-evicting",
+            4,
+            2,
+            2,
+            50,
+            40,
+            Writeback::start(1 << 20),
+        );
+        assert_eq!(stats, None);
+    }
+
     #[test]
     fn paged_external_range_index_matches_binary_search() {
         let mut ranges = Vec::new();
@@ -15771,36 +16634,43 @@ mod local_edge_writer_tests {
         assert_eq!(read_back.len(), expected.len());
         assert!(read_back == expected, "edges differ after the round trip");
 
-        // Each of the φ row's files took its own column group's edges, and a
-        // pass over the whole row, which plans each file on its own, reads
-        // them all back.
-        let phi_blocks = (1..partition_count)
-            .map(|col| (col, matrix.blocks[col].extents.as_slice()))
-            .collect::<Vec<_>>();
-        let mut phi_files_used = phi_blocks
-            .iter()
-            .filter(|(_, extents)| !extents.is_empty())
-            .map(|(block, _)| matrix.containers.container_index(*block))
+        // Each of the φ row's files took its own column group's edges, and
+        // read tasks planned over the whole row, sorted by where their bytes
+        // lie, read them all back, unflushed buffers included.
+        let mut phi_files_used = (1..partition_count)
+            .filter(|&col| !matrix.blocks[col].extents.is_empty())
+            .map(|col| matrix.containers.container_index(col))
             .collect::<Vec<_>>();
         phi_files_used.sort_unstable();
         phi_files_used.dedup();
         assert_eq!(phi_files_used.len(), phi_files);
-        let pass = matrix.containers.read_pass(&phi_blocks).unwrap();
-        let phi_blocks = &phi_blocks;
-        let mut phi_read = pass
-            .extents()
-            .flat_map(|(slot, bytes)| {
-                bytes.chunks_exact(record_len).map(move |encoded| {
-                    (phi_blocks[slot].0, decode_discontinuity_edge::<31>(encoded))
-                })
-            })
-            .chain((1..partition_count).flat_map(|col| {
-                matrix.blocks[col]
-                    .buffer
-                    .chunks_exact(record_len)
-                    .map(move |encoded| (col, decode_discontinuity_edge::<31>(encoded)))
-            }))
-            .collect::<Vec<_>>();
+        let mut tasks = Vec::new();
+        for col in 1..partition_count {
+            matrix.push_block_read_tasks(col, col, &mut tasks).unwrap();
+        }
+        tasks.sort_unstable_by_key(|task| task.key);
+        let mut scratch = vec![0u8; BLOCK_READ_TASK_BYTES];
+        let mut phi_read = Vec::new();
+        let mut previous_end = None;
+        for task in &tasks {
+            if let BlockedReadTask::File { offset, len, .. } = task.source {
+                assert!(len <= BLOCK_READ_TASK_BYTES && len.is_multiple_of(record_len));
+                // Sorted tasks of one file never overlap: extents are disjoint
+                // reservations, and a task never crosses its extent.
+                if let Some((container, end)) = previous_end
+                    && container == task.key.0
+                {
+                    assert!(offset >= end, "read tasks overlap in file {container}");
+                }
+                previous_end = Some((task.key.0, offset + len as u64));
+            }
+            let bytes = task.source.bytes(&mut scratch).unwrap();
+            phi_read.extend(
+                bytes
+                    .chunks_exact(task.record_len)
+                    .map(|encoded| (task.tag, decode_discontinuity_edge::<31>(encoded))),
+            );
+        }
         phi_read.sort_unstable_by_key(|(block, edge)| (*block, edge.unitig_index));
         assert!(
             phi_read
@@ -15809,7 +16679,7 @@ mod local_edge_writer_tests {
                     .filter(|(block, _)| *block < partition_count)
                     .cloned()
                     .collect::<Vec<_>>(),
-            "the φ row differs when read as a pass"
+            "the φ row differs when read by tasks"
         );
         assert_eq!(matrix.stats.edges, expected.len() as u64);
         assert_eq!(
@@ -15990,5 +16860,648 @@ mod local_edge_writer_tests {
             }
             assert_eq!(first_seen, expected_order, "groups follow first appearance");
         }
+    }
+}
+
+#[cfg(test)]
+mod parallel_discontinuity_tests {
+    use super::*;
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!(
+            "cf3-parallel-discontinuity-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        directory
+    }
+
+    fn pool(threads: usize) -> ThreadPool {
+        ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+    }
+
+    /// Absorbs three kinds of vertex from parallel tasks, column after column
+    /// in one table: seen twice through φ (a meta-vertex), twice through
+    /// vertices (a joined edge), or once (an unprocessed entry). Each drain
+    /// must yield every entry exactly once and leave no slot behind.
+    fn check_claimed_drain<const K: usize>() {
+        const VERTICES: u128 = 3_000;
+        const TASKS: u128 = 8;
+        let pool = pool(4);
+        let table = PartitionTable::<K>::with_max_entries(VERTICES as usize);
+        for column in 0..3u128 {
+            let vertex = |i: u128| Kmer::<K>::from_bits(column * 1_000_000 + 2 * i + 1);
+            let other_end = |i: u128, weight| PartitionOtherEnd {
+                endpoint: if i.is_multiple_of(3) {
+                    MatrixEndpoint::Phi
+                } else {
+                    MatrixEndpoint::Vertex(DiscontinuityEndpoint {
+                        vertex: Kmer::from_bits(column * 1_000_000 + 2 * i + 2),
+                        side: Side::Front,
+                    })
+                },
+                side_at_current: Side::Back,
+                weight,
+                in_same_part: false,
+                processed: false,
+            };
+            let outputs = pool.install(|| {
+                (0..TASKS)
+                    .into_par_iter()
+                    .map(|task| {
+                        let mut out = PartitionAbsorbOutput {
+                            edges: Vec::new(),
+                            meta_vertices: Vec::new(),
+                            claimed: Vec::new(),
+                        };
+                        for i in (task..VERTICES).step_by(TASKS as usize) {
+                            table.absorb_prepared(vertex(i), other_end(i, 1), 1, 4, &mut out);
+                        }
+                        // The second edges arrive from another task.
+                        for i in ((task + 1) % TASKS..VERTICES).step_by(TASKS as usize) {
+                            if i % 3 != 2 {
+                                table.absorb_prepared(vertex(i), other_end(i, 2), 1, 4, &mut out);
+                            }
+                        }
+                        out
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let meta = outputs
+                .iter()
+                .map(|out| out.meta_vertices.len())
+                .sum::<usize>();
+            let joined = outputs.iter().map(|out| out.edges.len()).sum::<usize>();
+            assert_eq!(meta as u128, VERTICES / 3);
+            assert_eq!(joined as u128, VERTICES / 3);
+            let claimed = outputs
+                .into_iter()
+                .map(|out| out.claimed)
+                .collect::<Vec<_>>();
+            let mut all_claimed = claimed.iter().flatten().copied().collect::<Vec<_>>();
+            all_claimed.sort_unstable();
+            all_claimed.dedup();
+            assert_eq!(all_claimed.len() as u128, VERTICES, "a slot claimed twice");
+            assert_eq!(table.live_slots() as u128, VERTICES);
+
+            let drained = table.drain_claimed(&claimed, &pool, |entries| {
+                entries
+                    .map(|(vertex, end)| (vertex.as_u128(), end.processed))
+                    .collect::<Vec<_>>()
+            });
+            let mut drained = drained.into_iter().flatten().collect::<Vec<_>>();
+            drained.sort_unstable();
+            let expected = (0..VERTICES)
+                .map(|i| (vertex(i).as_u128(), i % 3 != 2))
+                .collect::<Vec<_>>();
+            assert_eq!(drained, expected);
+            assert_eq!(table.live_slots(), 0, "column {column} left slots behind");
+        }
+    }
+
+    #[test]
+    fn partition_table_drain_reads_and_empties_only_claimed_slots() {
+        check_claimed_drain::<31>();
+        check_claimed_drain::<63>();
+    }
+
+    #[test]
+    fn wide_path_info_table_survives_collisions_and_generation_wraps() {
+        type Table = ConcurrentPathInfoTable<63>;
+        let table = Table::with_max_entries(6);
+        assert_eq!(table.slots.len(), 16);
+        // Two keys that hash to the same slot, so one probes past the other.
+        let mut first_by_slot = vec![None; table.slots.len()];
+        let (first, second) = (1u128..)
+            .find_map(|bits| {
+                let slot = Kmer::<63>::from_bits(bits).hash64(0) as usize & table.mask;
+                match first_by_slot[slot] {
+                    Some(first) => Some((Kmer::<63>::from_bits(first), Kmer::from_bits(bits))),
+                    None => {
+                        first_by_slot[slot] = Some(bits);
+                        None
+                    }
+                }
+            })
+            .unwrap();
+        let info = |generation: u64, offset| PathInfo::<63> {
+            path_id: Kmer::from_bits(u128::from(generation) * 1_000 + offset),
+            rank: generation + 1,
+            exit_side: Side::Back,
+            is_cycle: offset == 2,
+        };
+        // Start a few generations short of the wrap, so the loop crosses it
+        // and every slot is rewritten once.
+        table
+            .generation
+            .store(Table::MAX_GENERATION - 3, Ordering::Relaxed);
+        for round in 0..8u64 {
+            table.clear();
+            assert!(table.get(first).is_none() && table.get(second).is_none());
+            let generation = table.generation.load(Ordering::Relaxed);
+            assert!((1..=Table::MAX_GENERATION).contains(&generation));
+            assert!(table.insert(first, info(round, 1)));
+            assert!(table.insert(second, info(round, 2)));
+            assert!(!table.insert(first, info(round, 3)));
+            assert_eq!(table.get(first), Some(info(round, 1)));
+            assert_eq!(table.get(second), Some(info(round, 2)));
+        }
+    }
+
+    /// Loads a bucket that spans several read chunks into a table on four
+    /// threads, at both record widths.
+    fn check_chunked_path_info_load<const K: usize>() {
+        let dir = scratch_dir(&format!("path-info-k{K}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record_len = vertex_path_info_record_len::<K>();
+        let count = 3 * (1024 * 1024 / record_len) + 17;
+        let record = |i: usize| VertexPathInfo::<K> {
+            vertex: Kmer::from_bits(2 * i as u128 + 1),
+            info: PathInfo {
+                path_id: Kmer::from_bits(i as u128 + 5),
+                rank: (i % 1_000) as u64 + 1,
+                exit_side: if i.is_multiple_of(2) {
+                    Side::Front
+                } else {
+                    Side::Back
+                },
+                is_cycle: i.is_multiple_of(7),
+            },
+        };
+        let mut bytes = Vec::with_capacity(count * record_len);
+        for i in 0..count {
+            bytes.extend_from_slice(&encoded_vertex_path_info_record(&record(i))[..record_len]);
+        }
+        fs::write(vertex_path_info_bucket_path(&dir, 3), &bytes).unwrap();
+        let table = ExpansionPathInfoTable::<K>::with_max_entries(count);
+        table.clear();
+        let pool = pool(4);
+        let mut read = Duration::ZERO;
+        let mut insert = Duration::ZERO;
+        read_vertex_path_info_bucket_into::<K>(
+            &dir,
+            3,
+            &dir,
+            &table,
+            &pool,
+            &mut read,
+            &mut insert,
+        )
+        .unwrap();
+        for i in 0..count {
+            assert_eq!(
+                table.get(record(i).vertex),
+                Some(record(i).info),
+                "record {i}"
+            );
+        }
+        // A bucket no partition wrote loads nothing.
+        read_vertex_path_info_bucket_into::<K>(
+            &dir,
+            4,
+            &dir,
+            &table,
+            &pool,
+            &mut read,
+            &mut insert,
+        )
+        .unwrap();
+        // A torn bucket is refused.
+        fs::write(
+            vertex_path_info_bucket_path(&dir, 5),
+            &bytes[..record_len + 1],
+        )
+        .unwrap();
+        assert!(matches!(
+            read_vertex_path_info_bucket_into::<K>(
+                &dir,
+                5,
+                &dir,
+                &table,
+                &pool,
+                &mut read,
+                &mut insert
+            ),
+            Err(SerialCollationError::MalformedCoordBucket(_))
+        ));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_info_buckets_load_in_parallel_chunks() {
+        check_chunked_path_info_load::<31>();
+        check_chunked_path_info_load::<63>();
+    }
+
+    #[test]
+    fn path_info_descriptor_budget_counts_files_writers_and_margin() {
+        assert_eq!(
+            path_info_descriptors_needed(128, 512),
+            128 + 512 + PATH_INFO_SPARE_DESCRIPTORS
+        );
+        assert_eq!(path_info_descriptors_needed(usize::MAX, 1), usize::MAX);
+    }
+
+    /// Appends to the partitions' path-info files from many tasks at once,
+    /// on top of contraction's meta-vertices, and loads each partition in
+    /// turn, as expansion does.
+    fn check_path_info_files<const K: usize>(keep_open: bool) {
+        let dir = scratch_dir(&format!("path-info-files-k{K}-{keep_open}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record_len = vertex_path_info_record_len::<K>();
+        // φ and four partitions. Partition 1 gets nothing.
+        let partition_count = 5;
+        let record = |i: usize| VertexPathInfo::<K> {
+            vertex: Kmer::from_bits(2 * i as u128 + 1),
+            info: PathInfo {
+                path_id: Kmer::from_bits(i as u128 + 5),
+                rank: (i % 1_000) as u64 + 1,
+                exit_side: if i.is_multiple_of(2) {
+                    Side::Front
+                } else {
+                    Side::Back
+                },
+                is_cycle: i.is_multiple_of(7),
+            },
+        };
+        let encoded = |first: usize, count: usize| {
+            let mut bytes = Vec::with_capacity(count * record_len);
+            for i in first..first + count {
+                bytes.extend_from_slice(&encoded_vertex_path_info_record(&record(i))[..record_len]);
+            }
+            bytes
+        };
+        let mut expected = vec![Vec::new(); partition_count];
+        for (partition, first, count) in [(2, 0, 1_000), (4, 1_000, 500)] {
+            fs::write(
+                vertex_path_info_bucket_path(&dir, partition),
+                encoded(first, count),
+            )
+            .unwrap();
+            expected[partition].extend(first..first + count);
+        }
+        // Many small appends, encoded beforehand, so that they overlap.
+        let tasks = (0..2_000)
+            .map(|task| (2 + task % 3, 10_000 + task * 100, 1 + task * 37 % 90))
+            .collect::<Vec<_>>();
+        let payloads = tasks
+            .iter()
+            .map(|&(partition, first, count)| (partition, encoded(first, count)))
+            .collect::<Vec<_>>();
+        let pool = pool(8);
+        let mut files = VertexPathInfoFiles::open(&dir, partition_count, keep_open, &pool).unwrap();
+        let io = ExpansionIoTimes::default();
+        pool.install(|| {
+            payloads
+                .par_iter()
+                .with_max_len(1)
+                .try_for_each(|(partition, bytes)| files.append(*partition, bytes, &io))
+        })
+        .unwrap();
+        for &(partition, first, count) in &tasks {
+            expected[partition].extend(first..first + count);
+        }
+        assert_eq!(io.appends.load(Ordering::Relaxed), tasks.len() as u64);
+        assert_eq!(
+            io.appended_bytes.load(Ordering::Relaxed),
+            tasks
+                .iter()
+                .map(|&(_, _, count)| (count * record_len) as u64)
+                .sum::<u64>()
+        );
+        if keep_open {
+            assert_eq!(io.append_opens.load(Ordering::Relaxed), 0);
+            assert_eq!(io.append_closes.load(Ordering::Relaxed), 0);
+        }
+        let mut closer = BackgroundFileCloser::default();
+        let mut read = Duration::ZERO;
+        let mut insert = Duration::ZERO;
+        for partition in 1..partition_count {
+            let table =
+                ExpansionPathInfoTable::<K>::with_max_entries(expected[partition].len() + 1);
+            table.clear();
+            files
+                .load_into::<K>(
+                    partition,
+                    &dir,
+                    &table,
+                    &pool,
+                    &mut closer,
+                    &mut read,
+                    &mut insert,
+                )
+                .unwrap();
+            for &i in &expected[partition] {
+                assert_eq!(
+                    table.get(record(i).vertex),
+                    Some(record(i).info),
+                    "partition {partition}, record {i}"
+                );
+            }
+            for (other, records) in expected.iter().enumerate() {
+                if other != partition
+                    && let Some(&i) = records.first()
+                {
+                    assert_eq!(table.get(record(i).vertex), None, "partition {partition}");
+                }
+            }
+        }
+        assert!(files.open.iter().all(Option::is_none));
+        let (closed, _) = closer.finish();
+        assert_eq!(closed, if keep_open { partition_count - 1 } else { 0 });
+        // Every append landed whole, where no other did.
+        for (partition, records) in expected.iter().enumerate().skip(1) {
+            let len = fs::metadata(vertex_path_info_bucket_path(&dir, partition))
+                .map_or(0, |metadata| metadata.len());
+            assert_eq!(
+                len,
+                (records.len() * record_len) as u64,
+                "partition {partition}"
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_info_files_take_concurrent_appends_kept_open_or_not() {
+        for keep_open in [true, false] {
+            check_path_info_files::<31>(keep_open);
+            check_path_info_files::<63>(keep_open);
+        }
+    }
+
+    /// Writes path records into a few buckets from parallel tasks, enough to
+    /// fill several record buffers in each, with or without early writeback.
+    /// Every record must come back from its own bucket's file. With
+    /// writeback, every range written before the finish (the header and whole
+    /// record buffers) must have been started or left to the closes.
+    fn check_path_record_writeback(early: bool) {
+        const BUCKETS: u64 = 4;
+        const RECORDS_PER_BUCKET: u64 = 300_000;
+        const TASKS_PER_BUCKET: u64 = 100;
+        let dir = scratch_dir(&format!("path-record-writeback-{early}"));
+        fs::create_dir_all(&dir).unwrap();
+        let record = |bucket: u64, i: u64| StitchedCoordRecord {
+            path_id: (bucket << 32) | i,
+            rank: i % 1000,
+            unitig_index: i as u32,
+            reverse: i.is_multiple_of(2),
+            is_cycle: i.is_multiple_of(7),
+        };
+        let pool = pool(8);
+        // A window of one record buffer makes the thread wait on almost
+        // every range.
+        let writeback = early.then(|| Writeback::start(1 << 20).unwrap());
+        let writers = ConcurrentStitchedCoordWriters::new(&dir, BUCKETS as usize, 8, writeback);
+        pool.install(|| {
+            (0..(BUCKETS * TASKS_PER_BUCKET) as usize)
+                .into_par_iter()
+                .with_max_len(1)
+                .try_for_each(|task| {
+                    let task = task as u64;
+                    let bucket = task % BUCKETS;
+                    let records = (task / BUCKETS..RECORDS_PER_BUCKET)
+                        .step_by(TASKS_PER_BUCKET as usize)
+                        .map(|i| record(bucket, i))
+                        .collect::<Vec<_>>();
+                    writers.write_path_records(bucket as usize, &records)
+                })
+        })
+        .unwrap();
+        let (manifest, stats) = writers.finish(&pool).unwrap();
+
+        assert_eq!(manifest.len(), BUCKETS as usize);
+        for entry in &manifest {
+            assert_eq!(entry.records, RECORDS_PER_BUCKET);
+            let mut records = read_stitched_coord_bucket_file(entry).unwrap();
+            records.sort_by_key(|record| record.path_id);
+            let expected = (0..RECORDS_PER_BUCKET)
+                .map(|i| record(entry.bucket_id as u64, i))
+                .collect::<Vec<_>>();
+            assert!(records == expected, "bucket {}", entry.bucket_id);
+        }
+        match stats {
+            None => assert!(!early),
+            Some(stats) => {
+                assert!(early);
+                assert_eq!(stats.errors, 0);
+                // Staging holds at most a few thousand records per worker, so
+                // most of each bucket's 4.8 MB reaches its file before the
+                // finish, in whole 1 MiB record buffers.
+                let ranges = stats.started + stats.left;
+                assert!(ranges >= 3 * BUCKETS, "{stats:?}");
+                assert_eq!(
+                    stats.started_bytes + stats.left_bytes,
+                    ranges * (1 << 20) + BUCKETS * STITCH_COORD_HEADER_LEN,
+                    "{stats:?}"
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn path_records_survive_early_writeback_or_none() {
+        check_path_record_writeback(true);
+        check_path_record_writeback(false);
+    }
+
+    /// Writes three buckets through the background writer, one of them empty,
+    /// and checks each record's dense path id against its position in the
+    /// concatenated segments.
+    fn check_meta_vertex_writer<const K: usize>() {
+        let dir = scratch_dir(&format!("meta-writer-k{K}"));
+        fs::create_dir_all(&dir).unwrap();
+        let meta = |i: u64| SerialMetaVertex::<K> {
+            vertex: Kmer::from_bits(u128::from(i) * 3 + 1),
+            partition: 0,
+            entry_side: if i.is_multiple_of(2) {
+                Side::Back
+            } else {
+                Side::Front
+            },
+            weight: i % 50 + 1,
+            is_cycle: i.is_multiple_of(11),
+        };
+        let jobs = vec![
+            (
+                2,
+                vec![
+                    (0..40_000).map(meta).collect::<Vec<_>>(),
+                    Vec::new(),
+                    (40_000..40_005).map(meta).collect(),
+                ],
+            ),
+            (3, vec![Vec::new()]),
+            (1, vec![(50_000..50_100).map(meta).collect()]),
+        ];
+        let mut writer = MetaVertexBucketWriter::<K>::spawn(&dir).unwrap();
+        let mut path_id_base = 7u64;
+        let mut expected = Vec::new();
+        for (bucket_id, segments) in jobs {
+            let flat = segments.iter().flatten().cloned().collect::<Vec<_>>();
+            expected.push((bucket_id, path_id_base, flat.clone()));
+            writer
+                .submit(MetaVertexBucketJob {
+                    bucket_id,
+                    path_id_base,
+                    segments,
+                })
+                .unwrap();
+            path_id_base += flat.len() as u64;
+        }
+        writer.finish().unwrap();
+        let record_len = vertex_path_info_record_len::<K>();
+        for (bucket_id, path_id_base, flat) in expected {
+            let path = vertex_path_info_bucket_path(&dir, bucket_id);
+            if flat.is_empty() {
+                assert!(!path.exists(), "an empty bucket got a file");
+                continue;
+            }
+            let bytes = fs::read(&path).unwrap();
+            assert_eq!(bytes.len(), flat.len() * record_len);
+            for (index, (encoded, meta)) in bytes.chunks_exact(record_len).zip(&flat).enumerate() {
+                let record = decoded_vertex_path_info_record::<K>(encoded);
+                let path_id = if K <= 31 {
+                    meta.vertex
+                } else {
+                    Kmer::from_bits(u128::from(path_id_base) + index as u128)
+                };
+                assert_eq!(record.vertex, meta.vertex);
+                assert_eq!(
+                    record.info,
+                    PathInfo {
+                        path_id,
+                        rank: meta.weight,
+                        exit_side: meta.entry_side,
+                        is_cycle: meta.is_cycle,
+                    }
+                );
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn meta_vertex_writer_numbers_segments_like_one_vector() {
+        check_meta_vertex_writer::<31>();
+        check_meta_vertex_writer::<63>();
+    }
+
+    #[test]
+    fn meta_vertex_writer_reports_a_failed_write() {
+        // Never created, so the writer's first file fails.
+        let dir = scratch_dir("meta-writer-missing");
+        let mut writer = MetaVertexBucketWriter::<31>::spawn(&dir).unwrap();
+        let segments = vec![vec![SerialMetaVertex {
+            vertex: Kmer::from_bits(5),
+            partition: 1,
+            entry_side: Side::Back,
+            weight: 1,
+            is_cycle: false,
+        }]];
+        let submitted = writer.submit(MetaVertexBucketJob {
+            bucket_id: 1,
+            path_id_base: 0,
+            segments,
+        });
+        let finished = writer.finish().map(|_| ());
+        assert!(matches!(
+            submitted.and(finished),
+            Err(SerialCollationError::Io { .. })
+        ));
+    }
+
+    /// Fills every block with edges, some left in the matrix's own buffers
+    /// and more through appenders that write some out and keep the rest, then
+    /// flushes one column: its blocks must hold exactly their edges with
+    /// nothing buffered, and every other block must be as it was.
+    #[test]
+    fn flushing_a_column_hands_every_block_over() {
+        let dir = scratch_dir("column-flush");
+        let mut matrix = BlockedEdgeMatrix::<31>::create(&dir, 4).unwrap();
+        let partition_count = matrix.partition_count();
+        let record_len = discontinuity_edge_record_len::<31>();
+        let mut appenders = ConcurrentBlockedEdgeWriters::new(&matrix);
+        appenders.buffer_bytes = 5 * record_len;
+        let mut expected = vec![Vec::new(); partition_count * partition_count];
+        let mut unitig_index = 0usize;
+        let mut prepared = |block: usize, count: usize| {
+            (0..count)
+                .map(|_| {
+                    unitig_index += 1;
+                    let edge = DiscontinuityEdge::<31> {
+                        first: MatrixEndpoint::Vertex(DiscontinuityEndpoint {
+                            vertex: Kmer::from_bits(unitig_index as u128 * 2 + 1),
+                            side: Side::Back,
+                        }),
+                        second: MatrixEndpoint::Phi,
+                        weight: 1,
+                        unitig_bucket: 0,
+                        unitig_index,
+                        unitig_exit_side: Side::Front,
+                        phantom_unitig: None,
+                        swapped: false,
+                    };
+                    expected[block].push(edge.unitig_index);
+                    PreparedBlockedEdge {
+                        block,
+                        bytes: encode_discontinuity_edge(&edge),
+                        phi: block < partition_count,
+                        diagonal: block / partition_count == block % partition_count,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        for row in 0..partition_count {
+            for col in row..partition_count {
+                let block = matrix.block_index(row, col);
+                let own = prepared(block, 3);
+                matrix.add_prepared_edges_absolute(&own).unwrap();
+                let appended = prepared(block, 4 + row + col);
+                appenders.add_batch(&appended).unwrap();
+            }
+        }
+        let column = 3;
+        SerialDiscontinuityContractor::flush_blocked_column(
+            &mut matrix,
+            &appenders,
+            column,
+            &pool(4),
+        )
+        .unwrap();
+        for row in 0..partition_count {
+            for col in row..partition_count {
+                let block = matrix.block_index(row, col);
+                let appender = &appenders.blocks[block];
+                let pending = appender.buffer.lock().unwrap().len();
+                if col == column {
+                    assert!(matrix.blocks[block].buffer.is_empty());
+                    assert_eq!(pending, 0);
+                    let mut read = matrix
+                        .read_flushed_block(row, col)
+                        .unwrap()
+                        .into_iter()
+                        .map(|edge| edge.unitig_index)
+                        .collect::<Vec<_>>();
+                    read.sort_unstable();
+                    assert_eq!(read, expected[block], "block ({row}, {col})");
+                } else {
+                    // Untouched: its own three edges still buffered, and the
+                    // appender still holds what it took.
+                    assert_eq!(matrix.blocks[block].edges, 3);
+                    assert_eq!(matrix.blocks[block].buffer.len(), 3 * record_len);
+                    assert_eq!(
+                        appender.edges.load(Ordering::Relaxed),
+                        expected[block].len() - 3
+                    );
+                }
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

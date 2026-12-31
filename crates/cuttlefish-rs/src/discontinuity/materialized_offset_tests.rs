@@ -304,9 +304,13 @@ fn materialized_large_bucket_round_trip() {
         };
         let mut writer = MaterializedStitchedCoordShardWriter::create(&directory.0, 0, 7).unwrap();
         let base = (1u64 << 32) - 3;
-        let labels = writer.label_out.as_mut().unwrap();
-        labels.get_mut().set_len(base).unwrap();
-        labels.seek(SeekFrom::Start(base)).unwrap();
+        // The writer is fresh, so its label buffer is empty and the file can
+        // move under it.
+        let labels = writer.label_out.as_mut().unwrap().get_mut();
+        labels.file.set_len(base).unwrap();
+        labels.file.seek(SeekFrom::Start(base)).unwrap();
+        labels.written = base;
+        labels.handed_on = base;
         writer.label_bytes = base;
         if colored {
             writer
@@ -376,7 +380,7 @@ fn benchmark_materialized_coordinate_round_trip() {
             0,
             crate::state::ColorCoordinate::from_u40(42),
         )];
-        let shared = SharedMaterializedWriters::new(&directory, 1, 1, false);
+        let shared = SharedMaterializedWriters::new(&directory, 1, 1, false, None, 1);
         let mut batch = SharedMaterializedBatch::new(&shared, 1);
         let started = Instant::now();
         for index in 0..RECORDS {

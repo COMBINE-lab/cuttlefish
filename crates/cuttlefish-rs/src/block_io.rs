@@ -137,6 +137,17 @@ impl<W: Write> Lz4BlockWriter<W> {
         Ok(())
     }
 
+    /// The underlying writer. Blocks still pending have not reached it.
+    pub(crate) fn get_ref(&self) -> &W {
+        &self.inner
+    }
+
+    /// The underlying writer, to inspect; writing to it directly would split
+    /// the block stream.
+    pub(crate) fn get_mut(&mut self) -> &mut W {
+        &mut self.inner
+    }
+
     /// The underlying writer, after writing any pending block.
     #[cfg(test)]
     pub(crate) fn into_inner(mut self) -> W {
